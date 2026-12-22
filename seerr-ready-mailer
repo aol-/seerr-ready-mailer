@@ -1,0 +1,1290 @@
+#!/usr/bin/env python3
+"""
+Seerr Ready Mailer (GPL-3.0-or-later)
+
+Zero-dependency Python 3 daemon that watches Seerr media requests in read-only
+SQLite, verifies live playability directly against the Plex Media Server API,
+coalesces multi-season TV unpacks, and sends multipart plain-text + HTML
+"Ready on Plex" emails via SMTP without spamming historical requests.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import html
+import json
+import os
+import signal
+import smtplib
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from contextlib import closing
+from email.message import EmailMessage
+from pathlib import Path
+from typing import Any
+
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+_STOP_REQUESTED = False
+
+
+def _handle_stop_signal(signum: int, _frame: Any) -> None:
+    global _STOP_REQUESTED
+    _STOP_REQUESTED = True
+    print(f"[info] Received signal {signum}; shutting down cleanly...", flush=True)
+
+
+def _first_existing(candidates: list[str], fallback: str) -> str:
+    for cand in candidates:
+        p = os.path.expanduser(cand)
+        if os.path.exists(p):
+            return p
+    return os.path.expanduser(fallback)
+
+
+def default_paths() -> dict[str, str]:
+    return {
+        "seerr_config": _first_existing(
+            ["/container/Seerr/settings.json", "/opt/seerr/config/settings.json", "~/.config/seerr/settings.json"],
+            "/container/Seerr/settings.json",
+        ),
+        "data_dir": os.environ.get("SEERR_MAILER_DATA_DIR", "/container/seerr-ready-mailer"),
+    }
+
+
+def _clean_env(name: str, default: str = "") -> str:
+    val = os.environ.get(name, "")
+    if not val:
+        return default
+    s = val.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1]
+    return s.strip()
+
+
+def _parse_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    return str(val or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_skip_users(raw: str) -> set[str]:
+    return {p.strip().lower() for p in (raw or "").split(",") if p.strip()}
+
+
+def _utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def _utc_iso(now: dt.datetime | None = None) -> str:
+    return (now or _utc_now()).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _load_json(path: Path, default: Any) -> Any:
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[warn] Failed reading {path}: {exc}", file=sys.stderr, flush=True)
+        return default
+
+
+def _save_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + "\n")
+
+
+def _http_json(url: str, headers: dict[str, str] | None = None, timeout: int = 15) -> tuple[int, Any]:
+    req = urllib.request.Request(url, headers=dict(headers or {}), method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="ignore")
+        return resp.status, (json.loads(raw) if raw else {})
+
+
+def format_season_label(seasons: list[int]) -> str:
+    nums = sorted({int(s) for s in seasons})
+    if not nums:
+        return ""
+    if len(nums) == 1:
+        return "Specials" if nums[0] == 0 else f"Season {nums[0]}"
+    if nums[0] > 0 and nums == list(range(nums[0], nums[-1] + 1)):
+        return f"Seasons {nums[0]}\u2013{nums[-1]}"
+    return "Seasons " + ", ".join(str(n) for n in nums)
+
+
+def build_plex_watch_url(machine_id: str, target_rating_key: str, fallback_web_url: str = "") -> str:
+    mid = (machine_id or "").strip()
+    rk = (target_rating_key or "").strip()
+    if mid and rk:
+        key_q = urllib.parse.quote(f"/library/metadata/{rk}", safe="")
+        return f"https://app.plex.tv/desktop/#!/server/{urllib.parse.quote(mid, safe='')}/details?key={key_q}"
+    if fallback_web_url and fallback_web_url.startswith("http"):
+        return fallback_web_url
+    return "https://app.plex.tv/desktop"
+
+
+def resolve_smtp_config(args: argparse.Namespace, seerr_settings: dict[str, Any]) -> dict[str, Any] | None:
+    host = (getattr(args, "smtp_host", "") or _clean_env("SMTP_HOST")).strip()
+    if host:
+        port_raw = getattr(args, "smtp_port", 0) or _clean_env("SMTP_PORT", "587")
+        port = int(port_raw or 587)
+        tls_env = _clean_env("SMTP_TLS")
+        ssl_env = _clean_env("SMTP_SSL")
+        use_tls = bool(getattr(args, "smtp_tls", False)) or _parse_bool(tls_env)
+        use_ssl = bool(getattr(args, "smtp_ssl", False)) or _parse_bool(ssl_env)
+        if not use_tls and not use_ssl and port == 465:
+            use_ssl = True
+        return {
+            "host": host,
+            "port": port,
+            "tls": use_tls,
+            "ssl": use_ssl,
+            "user": (getattr(args, "smtp_user", "") or _clean_env("SMTP_USER")).strip(),
+            "pass": (getattr(args, "smtp_pass", "") or _clean_env("SMTP_PASS")).strip(),
+            "from": (getattr(args, "smtp_from", "") or _clean_env("SMTP_FROM") or _clean_env("SMTP_USER") or "plex@localhost").strip(),
+            "sender_name": (getattr(args, "smtp_sender_name", "") or _clean_env("SMTP_SENDER_NAME", "Plex Media Server")).strip(),
+        }
+
+    em = (seerr_settings.get("notifications") or {}).get("agents", {}).get("email", {})
+    opts = em.get("options", {}) if isinstance(em, dict) else {}
+    if isinstance(em, dict) and em.get("enabled") and str(opts.get("smtpHost") or "").strip():
+        secure = bool(opts.get("secure"))
+        return {
+            "host": str(opts.get("smtpHost")).strip(),
+            "port": int(opts.get("smtpPort") or 587),
+            "tls": not secure,
+            "ssl": secure,
+            "user": str(opts.get("authUser") or "").strip(),
+            "pass": str(opts.get("authPass") or "").strip(),
+            "from": str(opts.get("emailFrom") or "plex@localhost").strip(),
+            "sender_name": str(opts.get("senderName") or "Plex Media Server").strip(),
+        }
+    return None
+
+
+def _open_smtp(smtp_cfg: dict[str, Any]):
+    if smtp_cfg.get("ssl"):
+        smtp = smtplib.SMTP_SSL(smtp_cfg["host"], int(smtp_cfg["port"]), timeout=20)
+    else:
+        smtp = smtplib.SMTP(smtp_cfg["host"], int(smtp_cfg["port"]), timeout=20)
+        if smtp_cfg.get("tls"):
+            smtp.starttls()
+    if smtp_cfg.get("user") and smtp_cfg.get("pass"):
+        smtp.login(smtp_cfg["user"], smtp_cfg["pass"])
+    return smtp
+
+
+def check_smtp_connection(smtp_cfg: dict[str, Any]) -> tuple[int, bytes]:
+    with _open_smtp(smtp_cfg) as smtp:
+        return smtp.noop()
+
+
+def send_smtp_message(smtp_cfg: dict[str, Any], message: EmailMessage) -> None:
+    with _open_smtp(smtp_cfg) as smtp:
+        smtp.send_message(message)
+
+
+def build_ready_email(
+    smtp_cfg: dict[str, Any],
+    *,
+    to_addr: str,
+    requester_name: str,
+    media_type: str,
+    title: str,
+    year: str,
+    overview: str,
+    poster_url: str,
+    watch_url: str,
+    seasons: list[int] | None = None,
+) -> EmailMessage:
+    display_title = f"{title} ({year})" if year else title
+    season_label = format_season_label(seasons or []) if media_type == "tv" else ""
+
+    if media_type == "tv" and season_label:
+        subject = f"Ready on Plex: {display_title} \u2014 {season_label}"
+        headline = f"Your requested TV show is ready to watch on Plex!"
+        summary_line = f"{display_title} ({season_label}) is now available on Plex."
+    elif media_type == "tv":
+        subject = f"Ready on Plex: {display_title}"
+        headline = "Your requested TV show is ready to watch on Plex!"
+        summary_line = f"{display_title} is now available on Plex."
+    else:
+        subject = f"Ready on Plex: {display_title}"
+        headline = "Your requested movie is ready to watch on Plex!"
+        summary_line = f"{display_title} is now available on Plex."
+
+    short_overview = (overview or "").strip()
+    if len(short_overview) > 360:
+        short_overview = short_overview[:357].rstrip() + "..."
+
+    plain_lines = [
+        f"Hi {requester_name or 'there'},",
+        "",
+        summary_line,
+    ]
+    if short_overview:
+        plain_lines.extend(["", short_overview])
+    plain_lines.extend(
+        [
+            "",
+            f"Watch on Plex: {watch_url}",
+            "",
+            "Enjoy!",
+        ]
+    )
+
+    esc_name = html.escape(requester_name or "there")
+    esc_headline = html.escape(headline)
+    esc_title = html.escape(display_title)
+    esc_season = html.escape(season_label)
+    esc_overview = html.escape(short_overview)
+    esc_watch = html.escape(watch_url, quote=True)
+    esc_sender = html.escape(smtp_cfg.get("sender_name") or "Plex Media Server")
+
+    season_badge_html = (
+        f'<div style="display:inline-block;margin:8px 0 4px 0;padding:4px 10px;'
+        f'background:#2c2516;border:1px solid #e5a00d;border-radius:4px;'
+        f'color:#f5c518;font-size:12px;font-weight:600;">{esc_season}</div>'
+        if season_label
+        else ""
+    )
+    poster_html = (
+        f'<td style="width:128px;vertical-align:top;padding-right:18px;">'
+        f'<img src="{html.escape(poster_url, quote=True)}" alt="{esc_title}" '
+        f'width="120" style="display:block;border-radius:8px;border:1px solid #2e3440;" />'
+        f"</td>"
+        if poster_url
+        else ""
+    )
+    overview_html = (
+        f'<p style="margin:12px 0 0 0;color:#c9d1d9;font-size:14px;line-height:1.55;">{esc_overview}</p>'
+        if short_overview
+        else ""
+    )
+
+    html_body = f"""<!doctype html>
+<html>
+  <body style="margin:0;padding:24px;background:#0f1117;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#e6edf3;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;margin:0 auto;background:#161b22;border:1px solid #30363d;border-radius:12px;overflow:hidden;">
+      <tr>
+        <td style="padding:18px 24px;background:#1c2128;border-bottom:1px solid #30363d;">
+          <div style="font-size:12px;letter-spacing:0.08em;text-transform:uppercase;color:#e5a00d;font-weight:700;">{esc_sender}</div>
+          <div style="margin-top:4px;font-size:18px;font-weight:700;color:#ffffff;">{esc_headline}</div>
+        </td>
+      </tr>
+      <tr>
+        <td style="padding:22px 24px;">
+          <p style="margin:0 0 16px 0;font-size:15px;color:#e6edf3;">Hi {esc_name},</p>
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+            <tr>
+              {poster_html}
+              <td style="vertical-align:top;">
+                <div style="font-size:20px;font-weight:700;color:#ffffff;line-height:1.25;">{esc_title}</div>
+                {season_badge_html}
+                {overview_html}
+                <div style="margin-top:18px;">
+                  <a href="{esc_watch}" style="display:inline-block;padding:11px 20px;background:#e5a00d;color:#111318;text-decoration:none;font-weight:700;font-size:14px;border-radius:6px;">&#9654; Watch on Plex</a>
+                </div>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+      <tr>
+        <td style="padding:14px 24px;background:#11151c;border-top:1px solid #30363d;font-size:12px;color:#8b949e;">
+          Sent automatically when your requested media became playable on Plex.
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>"""
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    sender_name = smtp_cfg.get("sender_name") or ""
+    from_addr = smtp_cfg["from"]
+    msg["From"] = f"{sender_name} <{from_addr}>" if sender_name and "<" not in from_addr else from_addr
+    msg["To"] = to_addr
+    msg.set_content("\n".join(plain_lines))
+    msg.add_alternative(html_body, subtype="html")
+    return msg
+
+
+def resolve_plex_token(args: argparse.Namespace, db_path: str) -> str:
+    tok = (getattr(args, "plex_token", "") or _clean_env("PLEX_TOKEN")).strip()
+    if tok:
+        return tok
+    if not db_path or not os.path.exists(db_path):
+        return ""
+    try:
+        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)) as con:
+            row = con.execute(
+                "SELECT plexToken FROM user WHERE plexToken IS NOT NULL AND plexToken != '' ORDER BY id ASC LIMIT 1"
+            ).fetchone()
+            return str(row[0]).strip() if row and row[0] else ""
+    except Exception as exc:
+        print(f"[warn] Could not read Plex token from Seerr DB: {exc}", file=sys.stderr, flush=True)
+        return ""
+
+
+def resolve_plex_machine_id(seerr_settings: dict[str, Any], plex_url: str, plex_token: str) -> str:
+    mid = str((seerr_settings.get("plex") or {}).get("machineId") or "").strip()
+    if mid:
+        return mid
+    if not plex_url:
+        return ""
+    try:
+        hdrs = {"Accept": "application/json"}
+        if plex_token:
+            hdrs["X-Plex-Token"] = plex_token
+        _, payload = _http_json(f"{plex_url.rstrip('/')}/identity", hdrs, timeout=10)
+        return str((payload.get("MediaContainer") or {}).get("machineIdentifier") or "").strip()
+    except Exception:
+        return ""
+
+
+def verify_plex_movie(plex_url: str, plex_token: str, rating_key: str) -> dict[str, str] | None:
+    if not plex_url or not rating_key:
+        return None
+    hdrs = {"Accept": "application/json"}
+    if plex_token:
+        hdrs["X-Plex-Token"] = plex_token
+    try:
+        _, payload = _http_json(
+            f"{plex_url.rstrip('/')}/library/metadata/{urllib.parse.quote(str(rating_key), safe='')}",
+            hdrs,
+            timeout=10,
+        )
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            print(f"[warn] Plex movie metadata {rating_key} HTTP {exc.code}", file=sys.stderr, flush=True)
+        return None
+    except Exception as exc:
+        print(f"[warn] Plex movie metadata {rating_key} failed: {exc}", file=sys.stderr, flush=True)
+        return None
+
+    meta_list = (payload.get("MediaContainer") or {}).get("Metadata") or []
+    if not meta_list or not isinstance(meta_list[0], dict):
+        return None
+    md = meta_list[0]
+    if not md.get("Media"):
+        return None
+    return {
+        "rating_key": str(md.get("ratingKey") or rating_key),
+        "title": str(md.get("title") or ""),
+        "year": str(md.get("year") or ""),
+        "summary": str(md.get("summary") or ""),
+    }
+
+
+def verify_plex_tv_seasons(plex_url: str, plex_token: str, show_rating_key: str) -> dict[str, Any] | None:
+    if not plex_url or not show_rating_key:
+        return None
+    hdrs = {"Accept": "application/json"}
+    if plex_token:
+        hdrs["X-Plex-Token"] = plex_token
+    rk_q = urllib.parse.quote(str(show_rating_key), safe="")
+    try:
+        _, show_payload = _http_json(f"{plex_url.rstrip('/')}/library/metadata/{rk_q}", hdrs, timeout=10)
+        _, child_payload = _http_json(f"{plex_url.rstrip('/')}/library/metadata/{rk_q}/children", hdrs, timeout=10)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            print(f"[warn] Plex TV metadata {show_rating_key} HTTP {exc.code}", file=sys.stderr, flush=True)
+        return None
+    except Exception as exc:
+        print(f"[warn] Plex TV metadata {show_rating_key} failed: {exc}", file=sys.stderr, flush=True)
+        return None
+
+    meta_list = (show_payload.get("MediaContainer") or {}).get("Metadata") or []
+    md = meta_list[0] if meta_list and isinstance(meta_list[0], dict) else {}
+    seasons: dict[int, dict[str, Any]] = {}
+    for ch in (child_payload.get("MediaContainer") or {}).get("Metadata") or []:
+        if not isinstance(ch, dict) or ch.get("index") is None:
+            continue
+        try:
+            s_num = int(ch["index"])
+        except Exception:
+            continue
+        seasons[s_num] = {
+            "leaf_count": int(ch.get("leafCount") or 0),
+            "rating_key": str(ch.get("ratingKey") or ""),
+        }
+    return {
+        "show_rating_key": str(md.get("ratingKey") or show_rating_key),
+        "title": str(md.get("title") or ""),
+        "year": str(md.get("year") or ""),
+        "summary": str(md.get("summary") or ""),
+        "seasons": seasons,
+    }
+
+
+def fetch_seerr_metadata(
+    seerr_url: str,
+    seerr_api_key: str,
+    media_type: str,
+    tmdb_id: int | None,
+    fallback: dict[str, str] | None = None,
+) -> dict[str, str]:
+    fb = fallback or {}
+    out = {
+        "title": fb.get("title") or f"{media_type.upper()} #{tmdb_id or '?'}",
+        "year": fb.get("year") or "",
+        "overview": fb.get("summary") or "",
+        "poster_url": "",
+    }
+    if not seerr_url or not seerr_api_key or not tmdb_id:
+        return out
+    try:
+        _, body = _http_json(
+            f"{seerr_url.rstrip('/')}/api/v1/{media_type}/{int(tmdb_id)}",
+            {"X-Api-Key": seerr_api_key},
+            timeout=10,
+        )
+        if isinstance(body, dict):
+            title = str(body.get("title") or body.get("name") or "").strip()
+            if title:
+                out["title"] = title
+            d_str = str(body.get("releaseDate") or body.get("firstAirDate") or "").strip()
+            if len(d_str) >= 4:
+                out["year"] = d_str[:4]
+            ov = str(body.get("overview") or "").strip()
+            if ov:
+                out["overview"] = ov
+            poster_path = str(body.get("posterPath") or "").strip()
+            if poster_path.startswith("http"):
+                out["poster_url"] = poster_path
+            elif poster_path.startswith("/"):
+                out["poster_url"] = f"https://image.tmdb.org/t/p/w300{poster_path}"
+    except Exception as exc:
+        print(f"[warn] Seerr metadata lookup {media_type}/{tmdb_id} failed: {exc}", file=sys.stderr, flush=True)
+    return out
+
+
+def load_seerr_requests(db_path: str) -> tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]], dict[tuple[int, int], dict[str, Any]]]:
+    with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)) as con:
+        con.row_factory = sqlite3.Row
+        req_rows = [
+            dict(r)
+            for r in con.execute(
+                """
+                SELECT
+                    mr.id AS request_id,
+                    mr.type AS media_type,
+                    mr.status AS request_status,
+                    mr.is4k AS is_4k,
+                    mr.createdAt AS requested_at,
+                    m.id AS media_id,
+                    m.tmdbId AS tmdb_id,
+                    m.status AS media_status,
+                    m.status4k AS media_status_4k,
+                    m.ratingKey AS rating_key,
+                    m.ratingKey4k AS rating_key_4k,
+                    COALESCE(u.plexUsername, '') AS plex_username,
+                    COALESCE(u.username, '') AS username,
+                    COALESCE(u.email, '') AS requester_email,
+                    COALESCE(NULLIF(u.plexUsername, ''), NULLIF(u.username, ''), NULLIF(u.email, ''), 'there') AS requester_name
+                FROM media_request mr
+                JOIN media m ON m.id = mr.mediaId
+                LEFT JOIN user u ON u.id = mr.requestedById
+                WHERE mr.status IN (2, 5)
+                ORDER BY mr.id ASC
+                """
+            ).fetchall()
+        ]
+        sr_by_req: dict[int, list[dict[str, Any]]] = {}
+        for sr in con.execute(
+            "SELECT id, requestId, seasonNumber, status FROM season_request "
+            "WHERE requestId IS NOT NULL AND seasonNumber IS NOT NULL ORDER BY seasonNumber ASC"
+        ).fetchall():
+            sr_by_req.setdefault(int(sr["requestId"]), []).append(dict(sr))
+
+        seasons_by_key: dict[tuple[int, int], dict[str, Any]] = {}
+        for s in con.execute(
+            "SELECT mediaId, seasonNumber, status, status4k FROM season "
+            "WHERE mediaId IS NOT NULL AND seasonNumber IS NOT NULL"
+        ).fetchall():
+            seasons_by_key[(int(s["mediaId"]), int(s["seasonNumber"]))] = dict(s)
+
+    return req_rows, sr_by_req, seasons_by_key
+
+
+def _pick_tier_status_and_rk(req: dict[str, Any]) -> tuple[int, str]:
+    is_4k = bool(req.get("is_4k"))
+    if is_4k:
+        m_st = int(req.get("media_status_4k") or 0)
+        rk = str(req.get("rating_key_4k") or req.get("rating_key") or "").strip()
+    else:
+        m_st = int(req.get("media_status") or 0)
+        rk = str(req.get("rating_key") or req.get("rating_key_4k") or "").strip()
+    return m_st, rk
+
+
+def _season_tier_status(seasons_by_key: dict[tuple[int, int], dict[str, Any]], media_id: int, season_num: int, is_4k: bool) -> int:
+    row = seasons_by_key.get((media_id, season_num))
+    if not row:
+        return 0
+    return int((row.get("status4k") if is_4k else row.get("status")) or 0)
+
+
+def _should_skip_user(req: dict[str, Any], skip_users: set[str]) -> str | None:
+    email = str(req.get("requester_email") or "").strip()
+    if not email:
+        return "no_email"
+    identities = {
+        email.lower(),
+        str(req.get("plex_username") or "").strip().lower(),
+        str(req.get("username") or "").strip().lower(),
+    } - {""}
+    if identities & skip_users:
+        return "skip_users"
+    return None
+
+
+def _load_state(state_path: Path) -> dict[str, Any]:
+    raw = _load_json(state_path, {})
+    if not isinstance(raw, dict):
+        raw = {}
+    if not isinstance(raw.get("requests"), dict):
+        raw["requests"] = {}
+    return raw
+
+
+def process_poll_cycle(
+    args: argparse.Namespace,
+    *,
+    seed_mode: bool = False,
+    dry_run: bool = False,
+    now_dt: dt.datetime | None = None,
+) -> dict[str, int]:
+    seerr_cfg_path = Path(args.seerr_config)
+    seerr_settings = _load_json(seerr_cfg_path, {}) if seerr_cfg_path.exists() else {}
+    db_path = args.seerr_db or str(seerr_cfg_path.parent / "db" / "db.sqlite3")
+    if not os.path.exists(db_path):
+        raise FileNotFoundError(f"Seerr SQLite DB not found: {db_path}")
+
+    data_dir = Path(args.data_dir)
+    state_path = data_dir / "ready_state.json"
+    sent_log_path = data_dir / "sent_log.jsonl"
+
+    seerr_api_key = (getattr(args, "seerr_api_key", "") or _clean_env("SEERR_API_KEY") or str((seerr_settings.get("main") or {}).get("apiKey") or "")).strip()
+    plex_url = (args.plex_url or "").strip().rstrip("/")
+    plex_token = resolve_plex_token(args, db_path)
+    machine_id = resolve_plex_machine_id(seerr_settings, plex_url, plex_token)
+    skip_users = _parse_skip_users(args.skip_users)
+
+    smtp_cfg = None if (seed_mode or dry_run) else resolve_smtp_config(args, seerr_settings)
+
+    state = _load_state(state_path)
+    reqs_state: dict[str, dict[str, Any]] = state["requests"]
+
+    req_rows, sr_by_req, seasons_by_key = load_seerr_requests(db_path)
+
+    now = now_dt or _utc_now()
+    now_ts = now.timestamp()
+    ts_now = _utc_iso(now)
+
+    counts = {"seeded": 0, "emailed": 0, "skipped": 0, "settling": 0, "errors": 0}
+    dirty = False
+    plex_tv_cache: dict[str, dict[str, Any] | None] = {}
+
+    def _get_plex_tv(rk: str) -> dict[str, Any] | None:
+        if rk not in plex_tv_cache:
+            plex_tv_cache[rk] = verify_plex_tv_seasons(plex_url, plex_token, rk)
+        return plex_tv_cache[rk]
+
+    for req in req_rows:
+        req_id = int(req["request_id"])
+        req_key = str(req_id)
+        m_id = int(req["media_id"])
+        mtype = str(req["media_type"] or "movie").lower()
+        req_status = int(req["request_status"] or 0)
+        is_4k = bool(req.get("is_4k"))
+        m_st, rk = _pick_tier_status_and_rk(req)
+        st_entry = reqs_state.get(req_key, {})
+
+        if mtype == "movie":
+            if st_entry.get("notified_at") or st_entry.get("seeded_at") or st_entry.get("skipped_at"):
+                continue
+            if seed_mode:
+                if req_status == 5:
+                    pass
+                elif m_st in (4, 5) and rk:
+                    if not verify_plex_movie(plex_url, plex_token, rk):
+                        continue
+                else:
+                    continue
+                reqs_state[req_key] = {
+                    "type": "movie",
+                    "media_id": m_id,
+                    "tmdb_id": req.get("tmdb_id"),
+                    "seeded_at": ts_now,
+                }
+                counts["seeded"] += 1
+                dirty = True
+                continue
+
+            is_candidate = (req_status == 5 or m_st in (4, 5)) and bool(rk)
+            if not is_candidate:
+                continue
+
+            plex_mv = verify_plex_movie(plex_url, plex_token, rk)
+            if not plex_mv:
+                continue
+
+            skip_reason = _should_skip_user(req, skip_users)
+            if skip_reason:
+                reqs_state[req_key] = {
+                    "type": "movie",
+                    "media_id": m_id,
+                    "tmdb_id": req.get("tmdb_id"),
+                    "requester": req["requester_name"],
+                    "skipped_at": ts_now,
+                    "skip_reason": skip_reason,
+                }
+                counts["skipped"] += 1
+                dirty = True
+                continue
+
+            meta = fetch_seerr_metadata(args.seerr_url, seerr_api_key, "movie", req.get("tmdb_id"), fallback=plex_mv)
+            watch_url = build_plex_watch_url(machine_id, plex_mv["rating_key"])
+
+            if dry_run:
+                print(
+                    f"[dry-run] Would email {req['requester_email']} ({req['requester_name']}): "
+                    f"Movie '{meta['title']}' ({meta['year']}) -> {watch_url}",
+                    flush=True,
+                )
+                counts["emailed"] += 1
+                continue
+
+            if not smtp_cfg:
+                print(f"[warn] SMTP not configured; cannot email for request #{req_id} ({meta['title']})", file=sys.stderr, flush=True)
+                counts["errors"] += 1
+                continue
+
+            try:
+                msg = build_ready_email(
+                    smtp_cfg,
+                    to_addr=req["requester_email"],
+                    requester_name=req["requester_name"],
+                    media_type="movie",
+                    title=meta["title"],
+                    year=meta["year"],
+                    overview=meta["overview"],
+                    poster_url=meta["poster_url"],
+                    watch_url=watch_url,
+                )
+                send_smtp_message(smtp_cfg, msg)
+            except Exception as exc:
+                print(f"[error] Failed sending movie email for req #{req_id} to {req['requester_email']}: {exc}", file=sys.stderr, flush=True)
+                counts["errors"] += 1
+                continue
+
+            reqs_state[req_key] = {
+                "type": "movie",
+                "media_id": m_id,
+                "tmdb_id": req.get("tmdb_id"),
+                "title": meta["title"],
+                "year": meta["year"],
+                "to": req["requester_email"],
+                "requester": req["requester_name"],
+                "notified_at": ts_now,
+            }
+            state["updated_at"] = ts_now
+            _save_json(state_path, state)
+            _append_jsonl(
+                sent_log_path,
+                {
+                    "sent_at": ts_now,
+                    "request_id": req_id,
+                    "media_id": m_id,
+                    "media_type": "movie",
+                    "title": meta["title"],
+                    "year": meta["year"],
+                    "seasons": [],
+                    "to": req["requester_email"],
+                    "requester": req["requester_name"],
+                    "watch_url": watch_url,
+                },
+            )
+            print(
+                f"[sent] Movie '{meta['title']}' ({meta['year']}) -> {req['requester_email']} (req #{req_id})",
+                flush=True,
+            )
+            counts["emailed"] += 1
+            dirty = False
+            continue
+
+        # TV request handling
+        all_srs = sr_by_req.get(req_id, [])
+        pos_srs = [sr for sr in all_srs if int(sr["seasonNumber"]) > 0]
+        req_seasons = pos_srs if pos_srs else all_srs
+
+        if not req_seasons:
+            if st_entry.get("notified_at") or st_entry.get("seeded_at") or st_entry.get("skipped_at"):
+                continue
+            if not rk or (req_status != 5 and m_st not in (4, 5)):
+                continue
+            if seed_mode:
+                reqs_state[req_key] = {
+                    "type": "tv",
+                    "media_id": m_id,
+                    "tmdb_id": req.get("tmdb_id"),
+                    "handled_seasons": [],
+                    "seeded_at": ts_now,
+                }
+                counts["seeded"] += 1
+                dirty = True
+                continue
+            plex_tv = _get_plex_tv(rk)
+            if not plex_tv:
+                continue
+            playable_now = sorted(s for s, info in plex_tv["seasons"].items() if s > 0 and info["leaf_count"] >= 1)
+            if not playable_now:
+                continue
+            skip_reason = _should_skip_user(req, skip_users)
+            if skip_reason:
+                reqs_state[req_key] = {
+                    "type": "tv",
+                    "media_id": m_id,
+                    "tmdb_id": req.get("tmdb_id"),
+                    "handled_seasons": playable_now,
+                    "skipped_at": ts_now,
+                    "skip_reason": skip_reason,
+                }
+                counts["skipped"] += 1
+                dirty = True
+                continue
+            meta = fetch_seerr_metadata(args.seerr_url, seerr_api_key, "tv", req.get("tmdb_id"), fallback=plex_tv)
+            watch_url = build_plex_watch_url(machine_id, plex_tv["show_rating_key"])
+            if dry_run:
+                print(
+                    f"[dry-run] Would email {req['requester_email']} ({req['requester_name']}): "
+                    f"TV '{meta['title']}' ({format_season_label(playable_now)}) -> {watch_url}",
+                    flush=True,
+                )
+                counts["emailed"] += 1
+                continue
+            if not smtp_cfg:
+                print(f"[warn] SMTP not configured; cannot email for request #{req_id} ({meta['title']})", file=sys.stderr, flush=True)
+                counts["errors"] += 1
+                continue
+            try:
+                msg = build_ready_email(
+                    smtp_cfg,
+                    to_addr=req["requester_email"],
+                    requester_name=req["requester_name"],
+                    media_type="tv",
+                    title=meta["title"],
+                    year=meta["year"],
+                    overview=meta["overview"],
+                    poster_url=meta["poster_url"],
+                    watch_url=watch_url,
+                    seasons=playable_now,
+                )
+                send_smtp_message(smtp_cfg, msg)
+            except Exception as exc:
+                print(f"[error] Failed sending TV email for req #{req_id} to {req['requester_email']}: {exc}", file=sys.stderr, flush=True)
+                counts["errors"] += 1
+                continue
+            reqs_state[req_key] = {
+                "type": "tv",
+                "media_id": m_id,
+                "tmdb_id": req.get("tmdb_id"),
+                "title": meta["title"],
+                "year": meta["year"],
+                "to": req["requester_email"],
+                "requester": req["requester_name"],
+                "handled_seasons": playable_now,
+                "notified_at": ts_now,
+            }
+            state["updated_at"] = ts_now
+            _save_json(state_path, state)
+            _append_jsonl(
+                sent_log_path,
+                {
+                    "sent_at": ts_now,
+                    "request_id": req_id,
+                    "media_id": m_id,
+                    "media_type": "tv",
+                    "title": meta["title"],
+                    "year": meta["year"],
+                    "seasons": playable_now,
+                    "to": req["requester_email"],
+                    "requester": req["requester_name"],
+                    "watch_url": watch_url,
+                },
+            )
+            print(
+                f"[sent] TV '{meta['title']}' ({format_season_label(playable_now)}) -> {req['requester_email']} (req #{req_id})",
+                flush=True,
+            )
+            counts["emailed"] += 1
+            dirty = False
+            continue
+
+        handled = {int(s) for s in (st_entry.get("handled_seasons") or [])}
+        remaining = [sr for sr in req_seasons if int(sr["seasonNumber"]) not in handled]
+        if not remaining:
+            continue
+
+        if seed_mode:
+            ready_to_seed: set[int] = set()
+            need_plex_check: list[int] = []
+            for sr in remaining:
+                s_num = int(sr["seasonNumber"])
+                if int(sr["status"] or 0) == 5:
+                    ready_to_seed.add(s_num)
+                elif rk and _season_tier_status(seasons_by_key, m_id, s_num, is_4k) in (4, 5):
+                    need_plex_check.append(s_num)
+            if need_plex_check and rk:
+                plex_tv = _get_plex_tv(rk)
+                if plex_tv:
+                    for s_num in need_plex_check:
+                        if plex_tv["seasons"].get(s_num, {}).get("leaf_count", 0) >= 1:
+                            ready_to_seed.add(s_num)
+            if ready_to_seed:
+                entry = dict(st_entry)
+                entry.update(
+                    {
+                        "type": "tv",
+                        "media_id": m_id,
+                        "tmdb_id": req.get("tmdb_id"),
+                        "handled_seasons": sorted(handled | ready_to_seed),
+                        "seeded_at": entry.get("seeded_at") or ts_now,
+                    }
+                )
+                reqs_state[req_key] = entry
+                counts["seeded"] += 1
+                dirty = True
+            continue
+
+        if not rk:
+            continue
+
+        # Live TV check: filter quickly before querying Plex
+        candidate_seasons = [
+            sr
+            for sr in remaining
+            if int(sr["status"] or 0) == 5 or _season_tier_status(seasons_by_key, m_id, int(sr["seasonNumber"]), is_4k) in (4, 5)
+        ]
+        if not candidate_seasons:
+            if st_entry.get("pending_sig") is not None:
+                entry = dict(st_entry)
+                entry.pop("pending_sig", None)
+                entry.pop("pending_since", None)
+                reqs_state[req_key] = entry
+                dirty = True
+            continue
+
+        plex_tv = _get_plex_tv(rk)
+        if not plex_tv:
+            continue
+
+        playable_now = sorted(
+            int(sr["seasonNumber"])
+            for sr in candidate_seasons
+            if plex_tv["seasons"].get(int(sr["seasonNumber"]), {}).get("leaf_count", 0) >= 1
+        )
+        if not playable_now:
+            if st_entry.get("pending_sig") is not None:
+                entry = dict(st_entry)
+                entry.pop("pending_sig", None)
+                entry.pop("pending_since", None)
+                reqs_state[req_key] = entry
+                dirty = True
+            continue
+
+        playable_set = set(playable_now)
+        all_remaining_complete = all(
+            int(sr["status"] or 0) == 5 and int(sr["seasonNumber"]) in playable_set for sr in remaining
+        )
+
+        if not all_remaining_complete and args.settle_seconds > 0:
+            sig = [[s, int(plex_tv["seasons"][s]["leaf_count"])] for s in playable_now]
+            if st_entry.get("pending_sig") != sig:
+                entry = dict(st_entry)
+                entry.update(
+                    {
+                        "type": "tv",
+                        "media_id": m_id,
+                        "tmdb_id": req.get("tmdb_id"),
+                        "handled_seasons": sorted(handled),
+                        "pending_sig": sig,
+                        "pending_since": now_ts,
+                    }
+                )
+                reqs_state[req_key] = entry
+                counts["settling"] += 1
+                dirty = True
+                continue
+            elapsed = now_ts - float(st_entry.get("pending_since") or now_ts)
+            if elapsed < args.settle_seconds:
+                counts["settling"] += 1
+                continue
+
+        skip_reason = _should_skip_user(req, skip_users)
+        if skip_reason:
+            entry = dict(st_entry)
+            entry.update(
+                {
+                    "type": "tv",
+                    "media_id": m_id,
+                    "tmdb_id": req.get("tmdb_id"),
+                    "requester": req["requester_name"],
+                    "handled_seasons": sorted(handled | playable_set),
+                    "skipped_at": ts_now,
+                    "skip_reason": skip_reason,
+                }
+            )
+            entry.pop("pending_sig", None)
+            entry.pop("pending_since", None)
+            reqs_state[req_key] = entry
+            counts["skipped"] += 1
+            dirty = True
+            continue
+
+        target_rk = plex_tv["show_rating_key"]
+        if len(playable_now) == 1:
+            season_rk = str(plex_tv["seasons"].get(playable_now[0], {}).get("rating_key") or "").strip()
+            if season_rk:
+                target_rk = season_rk
+
+        meta = fetch_seerr_metadata(args.seerr_url, seerr_api_key, "tv", req.get("tmdb_id"), fallback=plex_tv)
+        watch_url = build_plex_watch_url(machine_id, target_rk)
+        season_label = format_season_label(playable_now)
+
+        if dry_run:
+            print(
+                f"[dry-run] Would email {req['requester_email']} ({req['requester_name']}): "
+                f"TV '{meta['title']}' ({season_label}) -> {watch_url}",
+                flush=True,
+            )
+            counts["emailed"] += 1
+            continue
+
+        if not smtp_cfg:
+            print(f"[warn] SMTP not configured; cannot email for request #{req_id} ({meta['title']})", file=sys.stderr, flush=True)
+            counts["errors"] += 1
+            continue
+
+        try:
+            msg = build_ready_email(
+                smtp_cfg,
+                to_addr=req["requester_email"],
+                requester_name=req["requester_name"],
+                media_type="tv",
+                title=meta["title"],
+                year=meta["year"],
+                overview=meta["overview"],
+                poster_url=meta["poster_url"],
+                watch_url=watch_url,
+                seasons=playable_now,
+            )
+            send_smtp_message(smtp_cfg, msg)
+        except Exception as exc:
+            print(f"[error] Failed sending TV email for req #{req_id} to {req['requester_email']}: {exc}", file=sys.stderr, flush=True)
+            counts["errors"] += 1
+            continue
+
+        entry = dict(st_entry)
+        entry.update(
+            {
+                "type": "tv",
+                "media_id": m_id,
+                "tmdb_id": req.get("tmdb_id"),
+                "title": meta["title"],
+                "year": meta["year"],
+                "to": req["requester_email"],
+                "requester": req["requester_name"],
+                "handled_seasons": sorted(handled | playable_set),
+                "notified_at": ts_now,
+            }
+        )
+        entry.pop("pending_sig", None)
+        entry.pop("pending_since", None)
+        reqs_state[req_key] = entry
+        state["updated_at"] = ts_now
+        _save_json(state_path, state)
+        _append_jsonl(
+            sent_log_path,
+            {
+                "sent_at": ts_now,
+                "request_id": req_id,
+                "media_id": m_id,
+                "media_type": "tv",
+                "title": meta["title"],
+                "year": meta["year"],
+                "seasons": playable_now,
+                "to": req["requester_email"],
+                "requester": req["requester_name"],
+                "watch_url": watch_url,
+            },
+        )
+        print(
+            f"[sent] TV '{meta['title']}' ({season_label}) -> {req['requester_email']} (req #{req_id})",
+            flush=True,
+        )
+        counts["emailed"] += 1
+        dirty = False
+
+    if seed_mode:
+        state["seeded_at"] = state.get("seeded_at") or ts_now
+        state["updated_at"] = ts_now
+        _save_json(state_path, state)
+    elif dirty:
+        state["updated_at"] = ts_now
+        _save_json(state_path, state)
+
+    return counts
+
+
+def _ensure_baseline_seed(args: argparse.Namespace) -> bool:
+    state_path = Path(args.data_dir) / "ready_state.json"
+    if state_path.exists() or getattr(args, "no_auto_seed", False):
+        return False
+    counts = process_poll_cycle(args, seed_mode=True)
+    print(
+        f"[seed] Auto-seeded {counts['seeded']} existing ready request(s) into {state_path} (0 emails sent). Watching for new arrivals...",
+        flush=True,
+    )
+    return True
+
+
+def cmd_seed(args: argparse.Namespace) -> int:
+    counts = process_poll_cycle(args, seed_mode=True)
+    state_path = Path(args.data_dir) / "ready_state.json"
+    print(f"Seeded {counts['seeded']} ready request(s) into {state_path} (0 emails sent).", flush=True)
+    return 0
+
+
+def cmd_once(args: argparse.Namespace) -> int:
+    if _ensure_baseline_seed(args):
+        return 0
+    counts = process_poll_cycle(args, seed_mode=False, dry_run=bool(args.dry_run))
+    print(
+        f"Poll complete: emailed={counts['emailed']} skipped={counts['skipped']} "
+        f"settling={counts['settling']} errors={counts['errors']}",
+        flush=True,
+    )
+    return 1 if counts["errors"] > 0 else 0
+
+
+def cmd_daemon(args: argparse.Namespace) -> int:
+    signal.signal(signal.SIGTERM, _handle_stop_signal)
+    signal.signal(signal.SIGINT, _handle_stop_signal)
+
+    interval = max(5, int(args.interval))
+    skip_users = sorted(_parse_skip_users(args.skip_users))
+    print(
+        f"[start] seerr-ready-mailer daemon starting (interval={interval}s, settle={args.settle_seconds}s, "
+        f"skip_users={skip_users}, data_dir={args.data_dir})",
+        flush=True,
+    )
+
+    try:
+        _ensure_baseline_seed(args)
+    except Exception as exc:
+        print(f"[error] Initial seed failed: {exc}", file=sys.stderr, flush=True)
+        return 1
+
+    while not _STOP_REQUESTED:
+        try:
+            counts = process_poll_cycle(args, seed_mode=False)
+            if counts["emailed"] or counts["skipped"] or counts["settling"] or counts["errors"]:
+                print(
+                    f"[poll] emailed={counts['emailed']} skipped={counts['skipped']} "
+                    f"settling={counts['settling']} errors={counts['errors']}",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[error] Poll cycle failed: {exc}", file=sys.stderr, flush=True)
+
+        for _ in range(interval):
+            if _STOP_REQUESTED:
+                break
+            time.sleep(1)
+
+    print("[stop] seerr-ready-mailer daemon stopped cleanly.", flush=True)
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    seerr_cfg_path = Path(args.seerr_config)
+    db_path = args.seerr_db or str(seerr_cfg_path.parent / "db" / "db.sqlite3")
+    state_path = Path(args.data_dir) / "ready_state.json"
+    state = _load_state(state_path)
+    reqs_state: dict[str, dict[str, Any]] = state["requests"]
+
+    seeded_cnt = sum(1 for v in reqs_state.values() if v.get("seeded_at"))
+    notified_cnt = sum(1 for v in reqs_state.values() if v.get("notified_at"))
+    skipped_cnt = sum(1 for v in reqs_state.values() if v.get("skipped_at"))
+    settling_cnt = sum(1 for v in reqs_state.values() if v.get("pending_sig"))
+
+    awaiting: list[dict[str, Any]] = []
+    if os.path.exists(db_path):
+        req_rows, sr_by_req, _ = load_seerr_requests(db_path)
+        for req in req_rows:
+            req_id = int(req["request_id"])
+            st_e = reqs_state.get(str(req_id), {})
+            mtype = str(req["media_type"] or "movie").lower()
+            if mtype == "movie":
+                if not (st_e.get("notified_at") or st_e.get("seeded_at") or st_e.get("skipped_at")):
+                    awaiting.append(req)
+            else:
+                all_srs = sr_by_req.get(req_id, [])
+                pos_srs = [sr for sr in all_srs if int(sr["seasonNumber"]) > 0]
+                req_seasons = pos_srs if pos_srs else all_srs
+                handled = {int(s) for s in (st_e.get("handled_seasons") or [])}
+                if req_seasons:
+                    rem = [int(sr["seasonNumber"]) for sr in req_seasons if int(sr["seasonNumber"]) not in handled]
+                    if rem:
+                        r_copy = dict(req)
+                        r_copy["remaining_seasons"] = rem
+                        awaiting.append(r_copy)
+                elif not (st_e.get("notified_at") or st_e.get("seeded_at") or st_e.get("skipped_at")):
+                    awaiting.append(req)
+
+    print(f"State file: {state_path} ({'exists' if state_path.exists() else 'not seeded yet'})")
+    print(
+        f"Tracked requests: {len(reqs_state)} (seeded={seeded_cnt}, emailed={notified_cnt}, "
+        f"skipped={skipped_cnt}, settling={settling_cnt})"
+    )
+    print(f"Actively awaiting Plex availability: {len(awaiting)}")
+    for r in awaiting[:15]:
+        extra = f" seasons={r['remaining_seasons']}" if r.get("remaining_seasons") else ""
+        print(
+            f"  - req #{r['request_id']} ({r['media_type']} media:{r['media_id']} tmdb:{r['tmdb_id']}) "
+            f"by {r['requester_name']} [req_status={r['request_status']} media_status={r['media_status']} rk={r['rating_key'] or '-'}]{extra}"
+        )
+    if len(awaiting) > 15:
+        print(f"  ...and {len(awaiting) - 15} more")
+    return 0
+
+
+def cmd_smtp_check(args: argparse.Namespace) -> int:
+    seerr_cfg_path = Path(args.seerr_config)
+    seerr_settings = _load_json(seerr_cfg_path, {}) if seerr_cfg_path.exists() else {}
+    smtp_cfg = resolve_smtp_config(args, seerr_settings)
+    if not smtp_cfg:
+        print("SMTP is not configured (set SMTP_HOST / SMTP_PORT / SMTP_USER / SMTP_PASS / SMTP_FROM).", file=sys.stderr)
+        return 2
+    code, resp = check_smtp_connection(smtp_cfg)
+    print(
+        f"SMTP OK: {smtp_cfg['host']}:{smtp_cfg['port']} "
+        f"(tls={smtp_cfg['tls']}, ssl={smtp_cfg['ssl']}, from={smtp_cfg['from']}, noop={code} {resp.decode('utf-8', errors='ignore')})"
+    )
+    return 0
+
+
+def cmd_test_email(args: argparse.Namespace) -> int:
+    seerr_cfg_path = Path(args.seerr_config)
+    seerr_settings = _load_json(seerr_cfg_path, {}) if seerr_cfg_path.exists() else {}
+    smtp_cfg = resolve_smtp_config(args, seerr_settings)
+    if not smtp_cfg:
+        print("SMTP is not configured (set SMTP_HOST / SMTP_PORT / SMTP_USER / SMTP_PASS / SMTP_FROM).", file=sys.stderr)
+        return 2
+    msg = build_ready_email(
+        smtp_cfg,
+        to_addr=args.to_email,
+        requester_name="Friend",
+        media_type="movie",
+        title="Sample Movie",
+        year="2026",
+        overview="This is a sample notification from seerr-ready-mailer verifying SMTP delivery and formatting.",
+        poster_url="",
+        watch_url="https://app.plex.tv/desktop",
+    )
+    send_smtp_message(smtp_cfg, msg)
+    print(f"Sent sample 'Ready on Plex' email to {args.to_email}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    defs = default_paths()
+    p = argparse.ArgumentParser(
+        description="Watch Seerr requests, verify live Plex availability, and email requesters when their media is ready."
+    )
+    p.add_argument("--seerr-config", default=_clean_env("SEERR_CONFIG", defs["seerr_config"]))
+    p.add_argument("--seerr-db", default=_clean_env("SEERR_DB", ""))
+    p.add_argument("--seerr-url", default=_clean_env("SEERR_URL", "http://127.0.0.1:5055"))
+    p.add_argument("--seerr-api-key", default=_clean_env("SEERR_API_KEY", ""))
+    p.add_argument("--plex-url", default=_clean_env("PLEX_URL", "http://127.0.0.1:32400"))
+    p.add_argument("--plex-token", default=_clean_env("PLEX_TOKEN", ""))
+    p.add_argument("--data-dir", default=defs["data_dir"])
+    p.add_argument(
+        "--skip-users",
+        default=_clean_env("SKIP_USERS", ""),
+        help="Comma-separated Plex usernames, usernames, or emails to skip sending ready emails to",
+    )
+    p.add_argument(
+        "--interval",
+        type=int,
+        default=int(_clean_env("POLL_INTERVAL", "30") or 30),
+        help="Daemon poll interval in seconds (default: 30)",
+    )
+    p.add_argument(
+        "--settle-seconds",
+        type=int,
+        default=int(_clean_env("SETTLE_SECONDS", "600") or 600),
+        help="Quiet-window seconds before emailing partially completed multi-season TV requests (default: 600)",
+    )
+    p.add_argument("--smtp-host", default="", help="Override SMTP_HOST")
+    p.add_argument("--smtp-port", type=int, default=0, help="Override SMTP_PORT")
+    p.add_argument("--smtp-tls", action="store_true", help="Enable STARTTLS")
+    p.add_argument("--smtp-ssl", action="store_true", help="Enable SMTP_SSL")
+    p.add_argument("--smtp-user", default="", help="Override SMTP_USER")
+    p.add_argument("--smtp-pass", default="", help="Override SMTP_PASS")
+    p.add_argument("--smtp-from", default="", help="Override SMTP_FROM")
+    p.add_argument("--smtp-sender-name", default="", help="Override SMTP_SENDER_NAME")
+
+    sub = p.add_subparsers(dest="command", required=True)
+    dm = sub.add_parser("daemon", help="Run continuously, emailing users as requested media becomes playable on Plex")
+    dm.add_argument("--no-auto-seed", action="store_true", help="Disable automatic first-boot seeding")
+
+    on = sub.add_parser("once", help="Run a single poll cycle and exit")
+    on.add_argument("--dry-run", action="store_true", help="Print emails that would be sent without sending or saving state")
+    on.add_argument("--no-auto-seed", action="store_true", help="Disable automatic first-boot seeding")
+
+    sub.add_parser("seed", help="Mark all currently playable requests/seasons as seeded (0 emails sent)")
+    sub.add_parser("status", help="Show ready_state.json summary and requests awaiting Plex availability")
+    sub.add_parser("smtp-check", help="Test SMTP TLS/SSL handshake and login (NOOP) without sending mail")
+
+    te = sub.add_parser("test-email", help="Send a sample 'Ready on Plex' email to verify delivery")
+    te.add_argument("to_email", help="Recipient email address for test email")
+    return p
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    if args.command == "daemon":
+        return cmd_daemon(args)
+    if args.command == "once":
+        return cmd_once(args)
+    if args.command == "seed":
+        return cmd_seed(args)
+    if args.command == "status":
+        return cmd_status(args)
+    if args.command == "smtp-check":
+        return cmd_smtp_check(args)
+    if args.command == "test-email":
+        return cmd_test_email(args)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
