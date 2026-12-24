@@ -1,4 +1,4 @@
-# Seerr Ready Mailer (`v1.0.0`)
+# Seerr Ready Mailer (`v1.1.0`)
 
 Zero-dependency Python 3 systemd daemon that watches **Seerr** media requests in read-only SQLite, verifies live playability directly against the **Plex Media Server** API, and emails requesters with a clean plain-text + HTML **"Ready on Plex"** notification (including TMDB poster art, summary, and a universal `app.plex.tv` deep link) the moment their movie or TV show lands on Plex.
 
@@ -7,6 +7,7 @@ Zero-dependency Python 3 systemd daemon that watches **Seerr** media requests in
 - **Live Plex Verification:** Confirms movies actually have indexed, playable `Media` streams (`GET /library/metadata/{ratingKey}`) and TV seasons have indexed episodes (`leafCount >= 1` via `/children`) before emailing—preventing premature alerts while Plex is still scanning.
 - **Zero Historical Spam (Auto-Seed):** On first run (or explicit `seed`), records all currently available historical requests and seasons into `ready_state.json` with `0` emails sent while leaving active in-flight downloads queued to notify as soon as they finish.
 - **Smart Multi-Season TV Coalescing (`--settle-seconds 600`):** Sends immediately when 100% of requested seasons complete (`status = 5`), or waits for a quiet settle window on partial/unpacking multi-season packs and airing seasons so users receive one consolidated email instead of per-season spam.
+- **Custom Sender Alias Verification (`verify-from` & Watchdog):** Enforces explicit RFC 5321 envelope `MAIL FROM`, `From`, and `Reply-To` headers (`SMTP_FROM` / `--smtp-from` / `SMTP_REPLY_TO`). When `SMTP_FROM` differs from `SMTP_USER` (e.g., sending from a Google Workspace alias via `smtp.gmail.com`), `verify-from` runs a self-cleaning IMAP loopback probe to detect if Gmail is still rewriting `From:` until added under **Settings → Accounts → Send mail as**, with optional once-daily Discord reminders and an automatic confirmation alert once cleared.
 - **Universal Plex Deep Links:** Builds `https://app.plex.tv/desktop/#!/server/{machineId}/details?key=...` links that work for both LAN and remote users, linking directly to the movie, the newly available season, or the show.
 - **Owner / User Exclusions (`--skip-users`):** Skip sending emails to server owners or specific accounts by Plex username, username, or email.
 - **Safe & Zero Dependencies:** Uses only the Python 3 standard library, strictly read-only SQLite (`mode=ro`), atomic state writes (`.tmp` + `replace()`), and graceful `SIGTERM`/`SIGINT` shutdown.
@@ -18,9 +19,10 @@ Zero-dependency Python 3 systemd daemon that watches **Seerr** media requests in
 cp .env.example smtp.env
 chmod 600 smtp.env
 
-# 2. Verify SMTP connectivity without sending an email
+# 2. Verify SMTP connectivity (and custom From alias preservation if SMTP_FROM != SMTP_USER)
 set -a && . ./smtp.env && set +a
 ./seerr-ready-mailer smtp-check
+./seerr-ready-mailer verify-from
 
 # 3. Baseline-seed existing available requests (0 emails sent)
 ./seerr-ready-mailer --skip-users admin seed
@@ -37,8 +39,9 @@ set -a && . ./smtp.env && set +a
 - `daemon` — Continuously poll Seerr + Plex every `--interval` seconds (auto-seeds on first boot).
 - `once [--dry-run]` — Run a single poll cycle and exit.
 - `seed` — Record all currently playable requests/seasons in `ready_state.json` without sending emails.
-- `status` — Show seeded, emailed, skipped, settling, and awaiting-Plex request counts.
+- `status` — Show `ready_state.json` summary, outbound `From` alias status, and requests awaiting Plex availability.
 - `smtp-check` — Verify SMTP TLS/SSL handshake and login (`NOOP`) without sending mail.
+- `verify-from` — Send a self-cleaning loopback probe to verify that the SMTP relay preserves `SMTP_FROM` without rewriting it to `SMTP_USER`.
 - `test-email <to_email>` — Send a sample "Ready on Plex" HTML + plain-text email to `<to_email>`.
 
 ## Testing

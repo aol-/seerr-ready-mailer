@@ -328,6 +328,113 @@ class SeerrReadyMailerTests(unittest.TestCase):
                 plain = sent[1].get_body(preferencelist=("plain",)).get_content()
                 self.assertIn("rk-s3", plain)
 
+    def test_explicit_envelope_from_and_reply_to(self) -> None:
+        smtp_cfg = {
+            "host": "smtp.gmail.com",
+            "port": 587,
+            "tls": True,
+            "ssl": False,
+            "user": "owner@example.com",
+            "pass": "secret",
+            "from": "media@example.com",
+            "reply_to": "media@example.com",
+            "sender_name": "Plex Media Server",
+            "imap_host": "imap.gmail.com",
+            "imap_port": 993,
+        }
+        msg = srm.build_ready_email(
+            smtp_cfg,
+            to_addr="alice@example.com",
+            requester_name="alice",
+            media_type="movie",
+            title="Arrival",
+            year="2016",
+            overview="First contact.",
+            poster_url="",
+            watch_url="https://app.plex.tv/desktop",
+        )
+        self.assertEqual(msg["From"], "Plex Media Server <media@example.com>")
+        self.assertEqual(msg["Reply-To"], "Plex Media Server <media@example.com>")
+
+        fake_smtp = mock.MagicMock()
+        fake_smtp.__enter__.return_value = fake_smtp
+        with mock.patch.object(srm, "_open_smtp", return_value=fake_smtp):
+            srm.send_smtp_message(smtp_cfg, msg)
+        fake_smtp.send_message.assert_called_once_with(msg, from_addr="media@example.com")
+
+    def test_from_alias_watchdog_reminder_and_clearance(self) -> None:
+        state_path = self.data_dir / "ready_state.json"
+        state = {"requests": {}}
+        args = self._make_args()
+        smtp_cfg = {
+            "host": "smtp.gmail.com",
+            "port": 587,
+            "tls": True,
+            "ssl": False,
+            "user": "owner@example.com",
+            "pass": "secret",
+            "from": "media@example.com",
+            "reply_to": "media@example.com",
+            "sender_name": "Plex Media Server",
+            "imap_host": "imap.gmail.com",
+            "imap_port": 993,
+        }
+        t0 = dt.datetime(2026, 12, 24, 12, 0, 0, tzinfo=dt.timezone.utc)
+        alerts: list[tuple[str, str, int]] = []
+
+        def _capture_alert(_args, title, desc, color=0):
+            alerts.append((title, desc, color))
+            return True
+
+        with mock.patch.object(srm, "send_discord_alert", side_effect=_capture_alert):
+            # Startup init arms reminder for 24h later without immediate Discord ping
+            srm.check_from_alias_watchdog(args, smtp_cfg, state, state_path, init_only=True, now_dt=t0)
+            self.assertEqual(len(alerts), 0)
+
+            # Before 24h: does not probe or remind
+            with mock.patch.object(srm, "probe_from_alias_loopback") as m_probe:
+                srm.check_from_alias_watchdog(
+                    args, smtp_cfg, state, state_path, now_dt=t0 + dt.timedelta(hours=12)
+                )
+                m_probe.assert_not_called()
+
+            # At +25h, still rewritten & not in_progress -> sends 1 daily reminder
+            with (
+                mock.patch.object(srm, "probe_from_alias_loopback", return_value=(False, "owner@example.com")),
+                mock.patch.object(srm, "inspect_latest_sent_from", return_value=("owner@example.com", False)),
+            ):
+                srm.check_from_alias_watchdog(
+                    args, smtp_cfg, state, state_path, now_dt=t0 + dt.timedelta(hours=25)
+                )
+                self.assertEqual(len(alerts), 1)
+                self.assertIn("Manual Action Needed", alerts[0][0])
+
+            # At +50h, Gmail confirmation email detected (in_progress=True) -> reminder suppressed
+            with (
+                mock.patch.object(srm, "probe_from_alias_loopback", return_value=(False, "owner@example.com")),
+                mock.patch.object(srm, "inspect_latest_sent_from", return_value=("owner@example.com", True)),
+            ):
+                srm.check_from_alias_watchdog(
+                    args, smtp_cfg, state, state_path, now_dt=t0 + dt.timedelta(hours=50)
+                )
+                self.assertEqual(len(alerts), 1)
+
+            # At +75h, alias preserved -> marks verified & posts one-time confirmation
+            with mock.patch.object(srm, "probe_from_alias_loopback", return_value=(True, "media@example.com")):
+                srm.check_from_alias_watchdog(
+                    args, smtp_cfg, state, state_path, now_dt=t0 + dt.timedelta(hours=75)
+                )
+                self.assertEqual(state.get("from_alias_verified"), "media@example.com")
+                self.assertEqual(len(alerts), 2)
+                self.assertIn("Verified", alerts[1][0])
+
+            # At +120h, already verified -> never probes again
+            with mock.patch.object(srm, "probe_from_alias_loopback") as m_probe2:
+                srm.check_from_alias_watchdog(
+                    args, smtp_cfg, state, state_path, now_dt=t0 + dt.timedelta(hours=120)
+                )
+                m_probe2.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

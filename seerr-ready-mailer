@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import email
+import email.utils
 import html
+import imaplib
 import json
 import os
 import signal
@@ -23,6 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from contextlib import closing
 from email.message import EmailMessage
 from pathlib import Path
@@ -148,6 +152,13 @@ def resolve_smtp_config(args: argparse.Namespace, seerr_settings: dict[str, Any]
         use_ssl = bool(getattr(args, "smtp_ssl", False)) or _parse_bool(ssl_env)
         if not use_tls and not use_ssl and port == 465:
             use_ssl = True
+        from_addr = (
+            getattr(args, "smtp_from", "") or _clean_env("SMTP_FROM") or _clean_env("SMTP_USER") or "plex@localhost"
+        ).strip()
+        reply_to = (getattr(args, "smtp_reply_to", "") or _clean_env("SMTP_REPLY_TO") or from_addr).strip()
+        default_imap = "imap.gmail.com" if host.lower().endswith("gmail.com") else ""
+        imap_host = (getattr(args, "imap_host", "") or _clean_env("IMAP_HOST", default_imap)).strip()
+        imap_port = int(getattr(args, "imap_port", 0) or _clean_env("IMAP_PORT", "993") or 993)
         return {
             "host": host,
             "port": port,
@@ -155,23 +166,37 @@ def resolve_smtp_config(args: argparse.Namespace, seerr_settings: dict[str, Any]
             "ssl": use_ssl,
             "user": (getattr(args, "smtp_user", "") or _clean_env("SMTP_USER")).strip(),
             "pass": (getattr(args, "smtp_pass", "") or _clean_env("SMTP_PASS")).strip(),
-            "from": (getattr(args, "smtp_from", "") or _clean_env("SMTP_FROM") or _clean_env("SMTP_USER") or "plex@localhost").strip(),
-            "sender_name": (getattr(args, "smtp_sender_name", "") or _clean_env("SMTP_SENDER_NAME", "Plex Media Server")).strip(),
+            "from": from_addr,
+            "reply_to": reply_to,
+            "sender_name": (
+                getattr(args, "smtp_sender_name", "") or _clean_env("SMTP_SENDER_NAME", "Plex Media Server")
+            ).strip(),
+            "imap_host": imap_host,
+            "imap_port": imap_port,
         }
 
     em = (seerr_settings.get("notifications") or {}).get("agents", {}).get("email", {})
     opts = em.get("options", {}) if isinstance(em, dict) else {}
     if isinstance(em, dict) and em.get("enabled") and str(opts.get("smtpHost") or "").strip():
         secure = bool(opts.get("secure"))
+        s_host = str(opts.get("smtpHost")).strip()
+        from_addr = (getattr(args, "smtp_from", "") or str(opts.get("emailFrom") or "plex@localhost")).strip()
+        reply_to = (getattr(args, "smtp_reply_to", "") or _clean_env("SMTP_REPLY_TO") or from_addr).strip()
+        default_imap = "imap.gmail.com" if s_host.lower().endswith("gmail.com") else ""
+        imap_host = (getattr(args, "imap_host", "") or _clean_env("IMAP_HOST", default_imap)).strip()
+        imap_port = int(getattr(args, "imap_port", 0) or _clean_env("IMAP_PORT", "993") or 993)
         return {
-            "host": str(opts.get("smtpHost")).strip(),
+            "host": s_host,
             "port": int(opts.get("smtpPort") or 587),
             "tls": not secure,
             "ssl": secure,
             "user": str(opts.get("authUser") or "").strip(),
             "pass": str(opts.get("authPass") or "").strip(),
-            "from": str(opts.get("emailFrom") or "plex@localhost").strip(),
+            "from": from_addr,
+            "reply_to": reply_to,
             "sender_name": str(opts.get("senderName") or "Plex Media Server").strip(),
+            "imap_host": imap_host,
+            "imap_port": imap_port,
         }
     return None
 
@@ -193,9 +218,343 @@ def check_smtp_connection(smtp_cfg: dict[str, Any]) -> tuple[int, bytes]:
         return smtp.noop()
 
 
+def _bare_email(addr: str) -> str:
+    parsed = email.utils.parseaddr(addr or "")[1].strip()
+    return (parsed or (addr or "").strip()).lower()
+
+
+def _format_address(sender_name: str, addr: str) -> str:
+    a = (addr or "").strip()
+    if sender_name and "<" not in a:
+        return f"{sender_name} <{a}>"
+    return a
+
+
 def send_smtp_message(smtp_cfg: dict[str, Any], message: EmailMessage) -> None:
+    envelope_from = _bare_email(smtp_cfg.get("from") or "")
     with _open_smtp(smtp_cfg) as smtp:
-        smtp.send_message(message)
+        if envelope_from:
+            smtp.send_message(message, from_addr=envelope_from)
+        else:
+            smtp.send_message(message)
+
+
+def needs_from_alias_verification(smtp_cfg: dict[str, Any] | None) -> bool:
+    if not smtp_cfg:
+        return False
+    user_addr = _bare_email(smtp_cfg.get("user") or "")
+    from_addr = _bare_email(smtp_cfg.get("from") or "")
+    return bool(
+        user_addr
+        and from_addr
+        and user_addr != from_addr
+        and smtp_cfg.get("pass")
+        and smtp_cfg.get("imap_host")
+    )
+
+
+def _extract_imap_header_bytes(fetch_data: Any) -> bytes:
+    if not isinstance(fetch_data, list):
+        return b""
+    for part in fetch_data:
+        if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
+            return bytes(part[1])
+    return b""
+
+
+def inspect_latest_sent_from(smtp_cfg: dict[str, Any], min_epoch: float = 0.0) -> tuple[str | None, bool]:
+    imap_host = str(smtp_cfg.get("imap_host") or "").strip()
+    imap_port = int(smtp_cfg.get("imap_port") or 993)
+    if not imap_host or not smtp_cfg.get("user") or not smtp_cfg.get("pass"):
+        return None, False
+
+    expected = _bare_email(smtp_cfg.get("from") or "")
+    latest_from: str | None = None
+    in_progress = False
+    since_str = (_utc_now() - dt.timedelta(days=1)).strftime("%d-%b-%Y")
+
+    M = imaplib.IMAP4_SSL(imap_host, imap_port, timeout=15)
+    try:
+        M.login(smtp_cfg["user"], smtp_cfg["pass"])
+        # Check for recent Gmail "Send Mail as" confirmation email still pending click
+        try:
+            st_all, _ = M.select('"[Gmail]/All Mail"', readonly=True)
+            if st_all == "OK":
+                typ_c, data_c = M.uid("SEARCH", None, "SINCE", since_str, "SUBJECT", '"Send Mail as"')
+                if typ_c == "OK" and data_c and data_c[0]:
+                    for uid in data_c[0].split()[-5:]:
+                        typ_f, fdata = M.uid("FETCH", uid, "(BODY.PEEK[HEADER.FIELDS (SUBJECT TO)])")
+                        if typ_f == "OK":
+                            raw_h = _extract_imap_header_bytes(fdata)
+                            hdrs = email.message_from_bytes(raw_h)
+                            blob = f"{hdrs.get('Subject', '')} {hdrs.get('To', '')}".lower()
+                            if expected and expected in blob:
+                                in_progress = True
+                                break
+        except Exception:
+            pass
+
+        st_sent, _ = M.select('"[Gmail]/Sent Mail"', readonly=True)
+        if st_sent == "OK":
+            typ_s, data_s = M.uid("SEARCH", None, "SUBJECT", '"Ready on Plex:"')
+            if typ_s == "OK" and data_s and data_s[0]:
+                uids = data_s[0].split()
+                if uids:
+                    typ_f, fdata = M.uid("FETCH", uids[-1], "(BODY.PEEK[HEADER.FIELDS (FROM DATE)])")
+                    if typ_f == "OK":
+                        hdrs = email.message_from_bytes(_extract_imap_header_bytes(fdata))
+                        msg_ok = True
+                        if min_epoch > 0 and hdrs.get("Date"):
+                            try:
+                                parsed_dt = email.utils.parsedate_to_datetime(hdrs["Date"])
+                                if parsed_dt.tzinfo is None:
+                                    parsed_dt = parsed_dt.replace(tzinfo=dt.timezone.utc)
+                                if parsed_dt.timestamp() < min_epoch:
+                                    msg_ok = False
+                            except Exception:
+                                pass
+                        if msg_ok:
+                            latest_from = _bare_email(hdrs.get("From", "")) or None
+    finally:
+        try:
+            M.logout()
+        except Exception:
+            pass
+    return latest_from, in_progress
+
+
+def _trash_imap_matches(M: imaplib.IMAP4_SSL, mailbox: str, nonce: str) -> None:
+    try:
+        st, _ = M.select(mailbox, readonly=False)
+        if st != "OK":
+            return
+        typ, data = M.uid("SEARCH", None, "SUBJECT", f'"{nonce}"')
+        if typ != "OK" or not data or not data[0]:
+            return
+        for uid in data[0].split():
+            try:
+                M.uid("COPY", uid, '"[Gmail]/Trash"')
+            except Exception:
+                pass
+            M.uid("STORE", uid, "+FLAGS.SILENT", r"(\Deleted)")
+        M.expunge()
+    except Exception:
+        pass
+
+
+def probe_from_alias_loopback(smtp_cfg: dict[str, Any], wait_seconds: int = 12) -> tuple[bool, str]:
+    expected = _bare_email(smtp_cfg.get("from") or "")
+    imap_host = str(smtp_cfg.get("imap_host") or "").strip()
+    imap_port = int(smtp_cfg.get("imap_port") or 993)
+    if not expected or not imap_host:
+        return True, expected
+
+    nonce = uuid.uuid4().hex[:12]
+    sender_name = smtp_cfg.get("sender_name") or "Plex Media Server"
+    formatted_from = _format_address(sender_name, smtp_cfg["from"])
+    probe_msg = EmailMessage()
+    probe_msg["Subject"] = f"[seerr-ready-mailer] from-check {nonce}"
+    probe_msg["From"] = formatted_from
+    probe_msg["Reply-To"] = formatted_from
+    probe_msg["To"] = expected
+    probe_msg.set_content("Automated outbound From-alias verification probe (auto-cleaned via IMAP).")
+
+    send_smtp_message(smtp_cfg, probe_msg)
+
+    actual_from = ""
+    deadline = time.monotonic() + max(3, int(wait_seconds))
+    M = imaplib.IMAP4_SSL(imap_host, imap_port, timeout=15)
+    try:
+        M.login(smtp_cfg["user"], smtp_cfg["pass"])
+        while time.monotonic() <= deadline:
+            st, _ = M.select('"[Gmail]/Sent Mail"', readonly=True)
+            if st == "OK":
+                typ, data = M.uid("SEARCH", None, "SUBJECT", f'"{nonce}"')
+                if typ == "OK" and data and data[0]:
+                    uid = data[0].split()[-1]
+                    typ_f, fdata = M.uid("FETCH", uid, "(BODY.PEEK[HEADER.FIELDS (FROM)])")
+                    if typ_f == "OK":
+                        hdrs = email.message_from_bytes(_extract_imap_header_bytes(fdata))
+                        actual_from = _bare_email(hdrs.get("From", ""))
+                        if actual_from:
+                            break
+            time.sleep(1.5)
+
+        # Clean up probe message from Sent Mail and Inbox so mailbox stays clean
+        _trash_imap_matches(M, '"[Gmail]/Sent Mail"', nonce)
+        _trash_imap_matches(M, "INBOX", nonce)
+    finally:
+        try:
+            M.logout()
+        except Exception:
+            pass
+
+    return (actual_from == expected), (actual_from or "unknown")
+
+
+def send_discord_alert(args: argparse.Namespace, title: str, description: str, color: int = 0xE67E22) -> bool:
+    embed_payload = {
+        "embeds": [
+            {
+                "title": title[:256],
+                "description": description[:4000],
+                "color": color,
+                "timestamp": _utc_now().isoformat(),
+            }
+        ]
+    }
+    raw_body = json.dumps(embed_payload).encode("utf-8")
+
+    webhook_url = (getattr(args, "discord_webhook", "") or _clean_env("DISCORD_WEBHOOK_URL")).strip()
+    if webhook_url:
+        req = urllib.request.Request(
+            webhook_url,
+            data=raw_body,
+            headers={"Content-Type": "application/json", "User-Agent": "seerr-ready-mailer/1.1"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return 200 <= resp.status < 300
+        except Exception as exc:
+            print(f"[warn] Discord webhook alert failed: {exc}", file=sys.stderr, flush=True)
+            return False
+
+    bot_token = (getattr(args, "discord_bot_token", "") or _clean_env("DISCORD_BOT_TOKEN")).strip()
+    channel_id = (getattr(args, "discord_channel_id", "") or _clean_env("DISCORD_CHANNEL_ID")).strip()
+    if bot_token and channel_id:
+        req = urllib.request.Request(
+            f"https://discord.com/api/v10/channels/{urllib.parse.quote(channel_id, safe='')}/messages",
+            data=raw_body,
+            headers={
+                "Authorization": f"Bot {bot_token}",
+                "Content-Type": "application/json",
+                "User-Agent": "DiscordBot (https://github.com/aol-/seerr-ready-mailer, 1.1.0)",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return 200 <= resp.status < 300
+        except Exception as exc:
+            print(f"[warn] Discord bot channel alert failed: {exc}", file=sys.stderr, flush=True)
+            return False
+
+    return False
+
+
+def check_from_alias_watchdog(
+    args: argparse.Namespace,
+    smtp_cfg: dict[str, Any] | None,
+    state: dict[str, Any],
+    state_path: Path,
+    *,
+    after_real_send: bool = False,
+    init_only: bool = False,
+    now_dt: dt.datetime | None = None,
+) -> None:
+    if not needs_from_alias_verification(smtp_cfg):
+        return
+    assert smtp_cfg is not None
+    expected = _bare_email(smtp_cfg["from"])
+    auth_user = _bare_email(smtp_cfg["user"])
+    if str(state.get("from_alias_verified") or "").lower() == expected:
+        return
+
+    now = now_dt or _utc_now()
+    now_ts = now.timestamp()
+    ts_now = _utc_iso(now)
+    state.setdefault("alias_watch_started_ts", now_ts)
+
+    def _mark_verified() -> None:
+        state["from_alias_verified"] = expected
+        state["from_alias_verified_at"] = ts_now
+        state["last_observed_from"] = expected
+        state["alias_in_progress"] = False
+        state["updated_at"] = ts_now
+        _save_json(state_path, state)
+        print(f"[verified] Outbound From header preserved as {expected}", flush=True)
+        send_discord_alert(
+            args,
+            f"\u2705 Outbound Email Alias Verified: {expected}",
+            f"`seerr-ready-mailer` confirmed that `{smtp_cfg['host']}` now preserves **`From: {expected}`** "
+            f"(no longer rewritten to `{auth_user}`). Daily reminders are now turned off.",
+            color=0x2ECC71,
+        )
+
+    if after_real_send:
+        time.sleep(3)
+        try:
+            actual, _ = inspect_latest_sent_from(smtp_cfg, min_epoch=now_ts - 180)
+        except Exception as exc:
+            print(f"[warn] Post-send From alias check failed: {exc}", file=sys.stderr, flush=True)
+            return
+        if actual:
+            state["last_observed_from"] = actual
+            if actual == expected:
+                _mark_verified()
+            else:
+                state["updated_at"] = ts_now
+                _save_json(state_path, state)
+        return
+
+    if init_only:
+        changed = False
+        if not state.get("last_alias_check_ts"):
+            state["last_alias_check_ts"] = now_ts
+            changed = True
+        if not state.get("last_alias_reminder_ts"):
+            state["last_alias_reminder_ts"] = now_ts
+            changed = True
+        if changed:
+            state["updated_at"] = ts_now
+            _save_json(state_path, state)
+        print(
+            f"[notice] Watching outbound From alias ({expected} via {auth_user}); "
+            f"once-daily Discord reminder armed until preserved.",
+            flush=True,
+        )
+        return
+
+    if now_ts - float(state.get("last_alias_check_ts") or 0) < 86400:
+        return
+
+    state["last_alias_check_ts"] = now_ts
+    try:
+        ok, actual = probe_from_alias_loopback(smtp_cfg)
+    except Exception as exc:
+        print(f"[warn] Daily From-alias loopback probe failed: {exc}", file=sys.stderr, flush=True)
+        state["updated_at"] = ts_now
+        _save_json(state_path, state)
+        return
+
+    if ok:
+        _mark_verified()
+        return
+
+    in_progress = False
+    try:
+        _, in_progress = inspect_latest_sent_from(smtp_cfg, min_epoch=now_ts - 86400)
+    except Exception:
+        pass
+
+    state["last_observed_from"] = actual
+    state["alias_in_progress"] = in_progress
+    if not in_progress and (now_ts - float(state.get("last_alias_reminder_ts") or 0) >= 86400):
+        sent_ok = send_discord_alert(
+            args,
+            f"\u26a0\ufe0f Manual Action Needed: Enable Gmail 'Send mail as' for {expected}",
+            f"`seerr-ready-mailer` is sending `From: {expected}`, but `{smtp_cfg['host']}` is still rewriting it to **`{actual}`**.\n\n"
+            f"**Fix (~30s in Gmail Web UI as `{auth_user}`):**\n"
+            f"1. Open Gmail \u2192 **Settings (\u2699\ufe0f) \u2192 See all settings \u2192 Accounts \u2192 Send mail as**\n"
+            f"2. Click **Add another email address** \u2192 Name: `Plex Media Server`, Email: `{expected}`, keep **Treat as an alias** checked.\n\n"
+            f"Once added, this reminder stops automatically and posts a confirmation alert.",
+            color=0xE67E22,
+        )
+        if sent_ok:
+            state["last_alias_reminder_ts"] = now_ts
+    state["updated_at"] = ts_now
+    _save_json(state_path, state)
 
 
 def build_ready_email(
@@ -317,7 +676,9 @@ def build_ready_email(
     msg["Subject"] = subject
     sender_name = smtp_cfg.get("sender_name") or ""
     from_addr = smtp_cfg["from"]
-    msg["From"] = f"{sender_name} <{from_addr}>" if sender_name and "<" not in from_addr else from_addr
+    reply_to = smtp_cfg.get("reply_to") or from_addr
+    msg["From"] = _format_address(sender_name, from_addr)
+    msg["Reply-To"] = _format_address(sender_name, reply_to)
     msg["To"] = to_addr
     msg.set_content("\n".join(plain_lines))
     msg.add_alternative(html_body, subtype="html")
@@ -716,13 +1077,14 @@ def process_poll_cycle(
                     "title": meta["title"],
                     "year": meta["year"],
                     "seasons": [],
+                    "from": smtp_cfg["from"],
                     "to": req["requester_email"],
                     "requester": req["requester_name"],
                     "watch_url": watch_url,
                 },
             )
             print(
-                f"[sent] Movie '{meta['title']}' ({meta['year']}) -> {req['requester_email']} (req #{req_id})",
+                f"[sent] Movie '{meta['title']}' ({meta['year']}) -> {req['requester_email']} (from={smtp_cfg['from']}, req #{req_id})",
                 flush=True,
             )
             counts["emailed"] += 1
@@ -824,13 +1186,14 @@ def process_poll_cycle(
                     "title": meta["title"],
                     "year": meta["year"],
                     "seasons": playable_now,
+                    "from": smtp_cfg["from"],
                     "to": req["requester_email"],
                     "requester": req["requester_name"],
                     "watch_url": watch_url,
                 },
             )
             print(
-                f"[sent] TV '{meta['title']}' ({format_season_label(playable_now)}) -> {req['requester_email']} (req #{req_id})",
+                f"[sent] TV '{meta['title']}' ({format_season_label(playable_now)}) -> {req['requester_email']} (from={smtp_cfg['from']}, req #{req_id})",
                 flush=True,
             )
             counts["emailed"] += 1
@@ -1030,13 +1393,14 @@ def process_poll_cycle(
                 "title": meta["title"],
                 "year": meta["year"],
                 "seasons": playable_now,
+                "from": smtp_cfg["from"],
                 "to": req["requester_email"],
                 "requester": req["requester_name"],
                 "watch_url": watch_url,
             },
         )
         print(
-            f"[sent] TV '{meta['title']}' ({season_label}) -> {req['requester_email']} (req #{req_id})",
+            f"[sent] TV '{meta['title']}' ({season_label}) -> {req['requester_email']} (from={smtp_cfg['from']}, req #{req_id})",
             flush=True,
         )
         counts["emailed"] += 1
@@ -1090,9 +1454,13 @@ def cmd_daemon(args: argparse.Namespace) -> int:
 
     interval = max(5, int(args.interval))
     skip_users = sorted(_parse_skip_users(args.skip_users))
+    seerr_cfg_path = Path(args.seerr_config)
+    seerr_settings = _load_json(seerr_cfg_path, {}) if seerr_cfg_path.exists() else {}
+    smtp_cfg = resolve_smtp_config(args, seerr_settings)
+    from_display = smtp_cfg["from"] if smtp_cfg else "unconfigured"
     print(
         f"[start] seerr-ready-mailer daemon starting (interval={interval}s, settle={args.settle_seconds}s, "
-        f"skip_users={skip_users}, data_dir={args.data_dir})",
+        f"from={from_display}, skip_users={skip_users}, data_dir={args.data_dir})",
         flush=True,
     )
 
@@ -1101,6 +1469,10 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"[error] Initial seed failed: {exc}", file=sys.stderr, flush=True)
         return 1
+
+    state_path = Path(args.data_dir) / "ready_state.json"
+    if smtp_cfg:
+        check_from_alias_watchdog(args, smtp_cfg, _load_state(state_path), state_path, init_only=True)
 
     while not _STOP_REQUESTED:
         try:
@@ -1111,6 +1483,10 @@ def cmd_daemon(args: argparse.Namespace) -> int:
                     f"settling={counts['settling']} errors={counts['errors']}",
                     flush=True,
                 )
+            if smtp_cfg:
+                if counts["emailed"] > 0:
+                    check_from_alias_watchdog(args, smtp_cfg, _load_state(state_path), state_path, after_real_send=True)
+                check_from_alias_watchdog(args, smtp_cfg, _load_state(state_path), state_path)
         except Exception as exc:
             print(f"[error] Poll cycle failed: {exc}", file=sys.stderr, flush=True)
 
@@ -1125,6 +1501,8 @@ def cmd_daemon(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     seerr_cfg_path = Path(args.seerr_config)
+    seerr_settings = _load_json(seerr_cfg_path, {}) if seerr_cfg_path.exists() else {}
+    smtp_cfg = resolve_smtp_config(args, seerr_settings)
     db_path = args.seerr_db or str(seerr_cfg_path.parent / "db" / "db.sqlite3")
     state_path = Path(args.data_dir) / "ready_state.json"
     state = _load_state(state_path)
@@ -1160,6 +1538,16 @@ def cmd_status(args: argparse.Namespace) -> int:
                     awaiting.append(req)
 
     print(f"State file: {state_path} ({'exists' if state_path.exists() else 'not seeded yet'})")
+    if smtp_cfg:
+        expected = _bare_email(smtp_cfg["from"])
+        if not needs_from_alias_verification(smtp_cfg):
+            alias_status = "direct"
+        elif str(state.get("from_alias_verified") or "").lower() == expected:
+            alias_status = f"verified ({state.get('from_alias_verified_at') or 'ok'})"
+        else:
+            obs = state.get("last_observed_from") or _bare_email(smtp_cfg["user"])
+            alias_status = f"rewritten -> {obs} (awaiting Gmail 'Send mail as' setup)"
+        print(f"Outbound From: {smtp_cfg['from']} (Reply-To: {smtp_cfg.get('reply_to') or smtp_cfg['from']}, status: {alias_status})")
     print(
         f"Tracked requests: {len(reqs_state)} (seeded={seeded_cnt}, emailed={notified_cnt}, "
         f"skipped={skipped_cnt}, settling={settling_cnt})"
@@ -1174,6 +1562,52 @@ def cmd_status(args: argparse.Namespace) -> int:
     if len(awaiting) > 15:
         print(f"  ...and {len(awaiting) - 15} more")
     return 0
+
+
+def cmd_verify_from(args: argparse.Namespace) -> int:
+    seerr_cfg_path = Path(args.seerr_config)
+    seerr_settings = _load_json(seerr_cfg_path, {}) if seerr_cfg_path.exists() else {}
+    smtp_cfg = resolve_smtp_config(args, seerr_settings)
+    if not smtp_cfg:
+        print("SMTP is not configured (set SMTP_HOST / SMTP_PORT / SMTP_USER / SMTP_PASS / SMTP_FROM).", file=sys.stderr)
+        return 2
+
+    expected = _bare_email(smtp_cfg["from"])
+    if not needs_from_alias_verification(smtp_cfg):
+        print(f"DIRECT: Outbound From ({expected}) matches SMTP login or IMAP verification is not applicable.")
+        return 0
+
+    state_path = Path(args.data_dir) / "ready_state.json"
+    state = _load_state(state_path)
+    ts_now = _utc_iso()
+    ok, actual = probe_from_alias_loopback(smtp_cfg)
+    state["last_observed_from"] = actual
+    state["last_alias_check_ts"] = _utc_now().timestamp()
+
+    if ok:
+        was_verified = str(state.get("from_alias_verified") or "").lower() == expected
+        state["from_alias_verified"] = expected
+        state["from_alias_verified_at"] = ts_now
+        state["alias_in_progress"] = False
+        state["updated_at"] = ts_now
+        _save_json(state_path, state)
+        if not was_verified:
+            send_discord_alert(
+                args,
+                f"\u2705 Outbound Email Alias Verified: {expected}",
+                f"`seerr-ready-mailer` confirmed that `{smtp_cfg['host']}` now preserves **`From: {expected}`**.",
+                color=0x2ECC71,
+            )
+        print(f"VERIFIED: Outbound emails preserve From: {expected}")
+        return 0
+
+    state["updated_at"] = ts_now
+    _save_json(state_path, state)
+    print(
+        f"REWRITTEN: SMTP server rewrote From: {expected} -> {actual}. "
+        f"Add {expected} under Gmail Settings -> See all settings -> Accounts -> Send mail as (Treat as an alias)."
+    )
+    return 1
 
 
 def cmd_smtp_check(args: argparse.Namespace) -> int:
@@ -1250,7 +1684,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--smtp-user", default="", help="Override SMTP_USER")
     p.add_argument("--smtp-pass", default="", help="Override SMTP_PASS")
     p.add_argument("--smtp-from", default="", help="Override SMTP_FROM")
+    p.add_argument("--smtp-reply-to", default="", help="Override SMTP_REPLY_TO (defaults to SMTP_FROM)")
     p.add_argument("--smtp-sender-name", default="", help="Override SMTP_SENDER_NAME")
+    p.add_argument("--imap-host", default="", help="Override IMAP_HOST for From-alias verification")
+    p.add_argument("--imap-port", type=int, default=0, help="Override IMAP_PORT (default: 993)")
+    p.add_argument("--discord-webhook", default="", help="Optional Discord webhook URL for alias verification alerts")
+    p.add_argument("--discord-bot-token", default="", help="Optional Discord bot token for alias verification alerts")
+    p.add_argument("--discord-channel-id", default="", help="Optional Discord channel ID for alias verification alerts")
 
     sub = p.add_subparsers(dest="command", required=True)
     dm = sub.add_parser("daemon", help="Run continuously, emailing users as requested media becomes playable on Plex")
@@ -1263,6 +1703,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("seed", help="Mark all currently playable requests/seasons as seeded (0 emails sent)")
     sub.add_parser("status", help="Show ready_state.json summary and requests awaiting Plex availability")
     sub.add_parser("smtp-check", help="Test SMTP TLS/SSL handshake and login (NOOP) without sending mail")
+    sub.add_parser("verify-from", help="Send a self-cleaning loopback probe to verify the SMTP relay preserves SMTP_FROM")
 
     te = sub.add_parser("test-email", help="Send a sample 'Ready on Plex' email to verify delivery")
     te.add_argument("to_email", help="Recipient email address for test email")
@@ -1281,6 +1722,8 @@ def main() -> int:
         return cmd_status(args)
     if args.command == "smtp-check":
         return cmd_smtp_check(args)
+    if args.command == "verify-from":
+        return cmd_verify_from(args)
     if args.command == "test-email":
         return cmd_test_email(args)
     return 2
