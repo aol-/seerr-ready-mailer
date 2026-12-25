@@ -435,6 +435,99 @@ class SeerrReadyMailerTests(unittest.TestCase):
                 )
                 m_probe2.assert_not_called()
 
+    def test_discord_report_on_sent_movie_and_tv_and_failure_isolation(self) -> None:
+        (self.data_dir / "ready_state.json").write_text(json.dumps({"requests": {}}), encoding="utf-8")
+        # Movie req #100 and TV req #101 (single completed season)
+        self.con.execute("INSERT INTO media VALUES (100, 'movie', 501, 5, 1, 'rk-mv-100', NULL)")
+        self.con.execute("INSERT INTO media_request VALUES (100, 'movie', 5, 0, '2026-12-25', 100, 2)")
+        self.con.execute("INSERT INTO media VALUES (101, 'tv', 502, 5, 1, 'rk-tv-101', NULL)")
+        self.con.execute("INSERT INTO media_request VALUES (101, 'tv', 5, 0, '2026-12-25', 101, 2)")
+        self.con.execute("INSERT INTO season VALUES (101, 101, 1, 5, 1)")
+        self.con.execute("INSERT INTO season_request VALUES (101, 101, 1, 5)")
+        self.con.commit()
+
+        args = self._make_args()
+        discord_calls: list[dict] = []
+
+        def _capture_discord(_args, title, description="", color=0, **kwargs):
+            discord_calls.append({"title": title, "description": description, "color": color, **kwargs})
+            return True
+
+        with (
+            mock.patch.object(
+                srm,
+                "verify_plex_movie",
+                return_value={"rating_key": "rk-mv-100", "title": "Interstellar", "year": "2014", "summary": "Space"},
+            ),
+            mock.patch.object(
+                srm,
+                "verify_plex_tv_seasons",
+                return_value={
+                    "show_rating_key": "rk-tv-101",
+                    "title": "Silo",
+                    "year": "2023",
+                    "summary": "Underground",
+                    "seasons": {1: {"leaf_count": 10, "rating_key": "rk-s1-101"}},
+                },
+            ),
+            mock.patch.object(
+                srm,
+                "fetch_seerr_metadata",
+                side_effect=lambda _u, _k, mtype, _tid, fallback=None: {
+                    "title": fallback["title"],
+                    "year": fallback["year"],
+                    "overview": fallback["summary"],
+                    "poster_url": f"https://image.tmdb.org/t/p/w300/{mtype}.jpg",
+                },
+            ),
+            mock.patch.object(srm, "send_smtp_message"),
+            mock.patch.object(srm, "send_discord_alert", side_effect=_capture_discord),
+        ):
+            counts = srm.process_poll_cycle(args)
+            self.assertEqual(counts["emailed"], 2)
+            self.assertEqual(len(discord_calls), 2)
+            self.assertIn("Interstellar (2014)", discord_calls[0]["title"])
+            self.assertEqual(discord_calls[0]["thumbnail_url"], "https://image.tmdb.org/t/p/w300/movie.jpg")
+            self.assertIn("alice@example.com", discord_calls[0]["fields"][0]["value"])
+            self.assertIn("notify@example.com", discord_calls[0]["fields"][1]["value"])
+
+            self.assertIn("Silo (2023)", discord_calls[1]["title"])
+            self.assertIn("Season 1", discord_calls[1]["title"])
+            self.assertIn("rk-s1-101", discord_calls[1]["url"])
+
+            log_lines = [
+                json.loads(line)
+                for line in (self.data_dir / "sent_log.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(log_lines), 2)
+            self.assertTrue(all(rec.get("discord_reported") is True for rec in log_lines))
+
+        # Test failure isolation: Discord exception must NOT cause a duplicate email on next poll
+        self.con.execute("INSERT INTO media VALUES (102, 'movie', 503, 5, 1, 'rk-mv-102', NULL)")
+        self.con.execute("INSERT INTO media_request VALUES (102, 'movie', 5, 0, '2026-12-25', 102, 2)")
+        self.con.commit()
+        sent_emails: list = []
+        with (
+            mock.patch.object(
+                srm,
+                "verify_plex_movie",
+                return_value={"rating_key": "rk-mv-102", "title": "Contact", "year": "1997", "summary": "Signal"},
+            ),
+            mock.patch.object(
+                srm,
+                "fetch_seerr_metadata",
+                return_value={"title": "Contact", "year": "1997", "overview": "Signal", "poster_url": ""},
+            ),
+            mock.patch.object(srm, "send_smtp_message", side_effect=lambda _c, m: sent_emails.append(m)),
+            mock.patch.object(srm, "send_discord_alert", side_effect=RuntimeError("discord timeout")),
+        ):
+            c1 = srm.process_poll_cycle(args)
+            self.assertEqual(c1["emailed"], 1)
+            c2 = srm.process_poll_cycle(args)
+            self.assertEqual(c2["emailed"], 0)
+            self.assertEqual(len(sent_emails), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

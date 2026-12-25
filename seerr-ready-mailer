@@ -392,25 +392,55 @@ def probe_from_alias_loopback(smtp_cfg: dict[str, Any], wait_seconds: int = 12) 
     return (actual_from == expected), (actual_from or "unknown")
 
 
-def send_discord_alert(args: argparse.Namespace, title: str, description: str, color: int = 0xE67E22) -> bool:
-    embed_payload = {
-        "embeds": [
-            {
-                "title": title[:256],
-                "description": description[:4000],
-                "color": color,
-                "timestamp": _utc_now().isoformat(),
-            }
-        ]
+def _discord_target_summary(args: argparse.Namespace) -> str | None:
+    if getattr(args, "no_discord_report", False):
+        return None
+    webhook_url = (getattr(args, "discord_webhook", "") or _clean_env("DISCORD_WEBHOOK_URL")).strip()
+    if webhook_url:
+        return "webhook"
+    bot_token = (getattr(args, "discord_bot_token", "") or _clean_env("DISCORD_BOT_TOKEN")).strip()
+    channel_id = (getattr(args, "discord_channel_id", "") or _clean_env("DISCORD_CHANNEL_ID")).strip()
+    if bot_token and channel_id:
+        suffix = channel_id[-4:] if len(channel_id) >= 4 else channel_id
+        return f"bot channel ...{suffix}"
+    return None
+
+
+def send_discord_alert(
+    args: argparse.Namespace,
+    title: str,
+    description: str = "",
+    color: int = 0xE67E22,
+    *,
+    url: str = "",
+    thumbnail_url: str = "",
+    fields: list[dict[str, Any]] | None = None,
+    footer_text: str = "",
+) -> bool:
+    embed: dict[str, Any] = {
+        "title": title[:256],
+        "color": color,
+        "timestamp": _utc_now().isoformat(),
     }
-    raw_body = json.dumps(embed_payload).encode("utf-8")
+    if description:
+        embed["description"] = description[:4000]
+    if url and url.startswith("http"):
+        embed["url"] = url
+    if thumbnail_url and thumbnail_url.startswith("http"):
+        embed["thumbnail"] = {"url": thumbnail_url}
+    if fields:
+        embed["fields"] = fields[:25]
+    if footer_text:
+        embed["footer"] = {"text": footer_text[:2048]}
+
+    raw_body = json.dumps({"embeds": [embed]}).encode("utf-8")
 
     webhook_url = (getattr(args, "discord_webhook", "") or _clean_env("DISCORD_WEBHOOK_URL")).strip()
     if webhook_url:
         req = urllib.request.Request(
             webhook_url,
             data=raw_body,
-            headers={"Content-Type": "application/json", "User-Agent": "seerr-ready-mailer/1.1"},
+            headers={"Content-Type": "application/json", "User-Agent": "seerr-ready-mailer/1.2"},
             method="POST",
         )
         try:
@@ -429,7 +459,7 @@ def send_discord_alert(args: argparse.Namespace, title: str, description: str, c
             headers={
                 "Authorization": f"Bot {bot_token}",
                 "Content-Type": "application/json",
-                "User-Agent": "DiscordBot (https://github.com/aol-/seerr-ready-mailer, 1.1.0)",
+                "User-Agent": "DiscordBot (https://github.com/aol-/seerr-ready-mailer, 1.2.0)",
             },
             method="POST",
         )
@@ -441,6 +471,56 @@ def send_discord_alert(args: argparse.Namespace, title: str, description: str, c
             return False
 
     return False
+
+
+def report_sent_email_to_discord(
+    args: argparse.Namespace,
+    *,
+    request_id: int,
+    media_type: str,
+    title: str,
+    year: str,
+    requester_name: str,
+    to_addr: str,
+    from_addr: str,
+    watch_url: str,
+    poster_url: str = "",
+    seasons: list[int] | None = None,
+) -> bool:
+    if getattr(args, "no_discord_report", False):
+        return False
+    display_title = f"{title} ({year})" if year else title
+    season_label = format_season_label(seasons or []) if media_type == "tv" else ""
+    if media_type == "tv" and season_label:
+        embed_title = f"\U0001f4e7 Ready Email Sent: {display_title} \u2014 {season_label}"
+    else:
+        embed_title = f"\U0001f4e7 Ready Email Sent: {display_title}"
+    media_kind = "TV show" if media_type == "tv" else "movie"
+    req_summary = (
+        f"TV \u2022 {season_label} (`#{request_id}`)"
+        if (media_type == "tv" and season_label)
+        else f"{'TV' if media_type == 'tv' else 'Movie'} (`#{request_id}`)"
+    )
+    sender_clean = _bare_email(from_addr) or from_addr
+    fields = [
+        {"name": "Recipient", "value": f"**{requester_name}** (`{to_addr}`)", "inline": True},
+        {"name": "Sent From", "value": f"`{sender_clean}`", "inline": True},
+        {"name": "Request", "value": req_summary, "inline": True},
+    ]
+    try:
+        return send_discord_alert(
+            args,
+            embed_title,
+            f"Notified **{requester_name}** that their requested {media_kind} is ready to watch on Plex.",
+            color=0xE5A00D,
+            url=watch_url,
+            thumbnail_url=poster_url,
+            fields=fields,
+            footer_text="Seerr Ready Mailer \u2022 Playable on Plex",
+        )
+    except Exception as exc:
+        print(f"[warn] Discord sent-email report failed for req #{request_id}: {exc}", file=sys.stderr, flush=True)
+        return False
 
 
 def check_from_alias_watchdog(
@@ -1067,6 +1147,18 @@ def process_poll_cycle(
             }
             state["updated_at"] = ts_now
             _save_json(state_path, state)
+            discord_ok = report_sent_email_to_discord(
+                args,
+                request_id=req_id,
+                media_type="movie",
+                title=meta["title"],
+                year=meta["year"],
+                requester_name=req["requester_name"],
+                to_addr=req["requester_email"],
+                from_addr=smtp_cfg["from"],
+                watch_url=watch_url,
+                poster_url=meta["poster_url"],
+            )
             _append_jsonl(
                 sent_log_path,
                 {
@@ -1081,10 +1173,12 @@ def process_poll_cycle(
                     "to": req["requester_email"],
                     "requester": req["requester_name"],
                     "watch_url": watch_url,
+                    "discord_reported": discord_ok,
                 },
             )
             print(
-                f"[sent] Movie '{meta['title']}' ({meta['year']}) -> {req['requester_email']} (from={smtp_cfg['from']}, req #{req_id})",
+                f"[sent] Movie '{meta['title']}' ({meta['year']}) -> {req['requester_email']} "
+                f"(from={smtp_cfg['from']}, discord={discord_ok}, req #{req_id})",
                 flush=True,
             )
             counts["emailed"] += 1
@@ -1176,6 +1270,19 @@ def process_poll_cycle(
             }
             state["updated_at"] = ts_now
             _save_json(state_path, state)
+            discord_ok = report_sent_email_to_discord(
+                args,
+                request_id=req_id,
+                media_type="tv",
+                title=meta["title"],
+                year=meta["year"],
+                requester_name=req["requester_name"],
+                to_addr=req["requester_email"],
+                from_addr=smtp_cfg["from"],
+                watch_url=watch_url,
+                poster_url=meta["poster_url"],
+                seasons=playable_now,
+            )
             _append_jsonl(
                 sent_log_path,
                 {
@@ -1190,10 +1297,12 @@ def process_poll_cycle(
                     "to": req["requester_email"],
                     "requester": req["requester_name"],
                     "watch_url": watch_url,
+                    "discord_reported": discord_ok,
                 },
             )
             print(
-                f"[sent] TV '{meta['title']}' ({format_season_label(playable_now)}) -> {req['requester_email']} (from={smtp_cfg['from']}, req #{req_id})",
+                f"[sent] TV '{meta['title']}' ({format_season_label(playable_now)}) -> {req['requester_email']} "
+                f"(from={smtp_cfg['from']}, discord={discord_ok}, req #{req_id})",
                 flush=True,
             )
             counts["emailed"] += 1
@@ -1383,6 +1492,19 @@ def process_poll_cycle(
         reqs_state[req_key] = entry
         state["updated_at"] = ts_now
         _save_json(state_path, state)
+        discord_ok = report_sent_email_to_discord(
+            args,
+            request_id=req_id,
+            media_type="tv",
+            title=meta["title"],
+            year=meta["year"],
+            requester_name=req["requester_name"],
+            to_addr=req["requester_email"],
+            from_addr=smtp_cfg["from"],
+            watch_url=watch_url,
+            poster_url=meta["poster_url"],
+            seasons=playable_now,
+        )
         _append_jsonl(
             sent_log_path,
             {
@@ -1397,10 +1519,12 @@ def process_poll_cycle(
                 "to": req["requester_email"],
                 "requester": req["requester_name"],
                 "watch_url": watch_url,
+                "discord_reported": discord_ok,
             },
         )
         print(
-            f"[sent] TV '{meta['title']}' ({season_label}) -> {req['requester_email']} (from={smtp_cfg['from']}, req #{req_id})",
+            f"[sent] TV '{meta['title']}' ({season_label}) -> {req['requester_email']} "
+            f"(from={smtp_cfg['from']}, discord={discord_ok}, req #{req_id})",
             flush=True,
         )
         counts["emailed"] += 1
@@ -1458,9 +1582,10 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     seerr_settings = _load_json(seerr_cfg_path, {}) if seerr_cfg_path.exists() else {}
     smtp_cfg = resolve_smtp_config(args, seerr_settings)
     from_display = smtp_cfg["from"] if smtp_cfg else "unconfigured"
+    discord_target = _discord_target_summary(args)
     print(
         f"[start] seerr-ready-mailer daemon starting (interval={interval}s, settle={args.settle_seconds}s, "
-        f"from={from_display}, skip_users={skip_users}, data_dir={args.data_dir})",
+        f"from={from_display}, discord_reports={'on' if discord_target else 'off'}, skip_users={skip_users}, data_dir={args.data_dir})",
         flush=True,
     )
 
@@ -1548,6 +1673,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             obs = state.get("last_observed_from") or _bare_email(smtp_cfg["user"])
             alias_status = f"rewritten -> {obs} (awaiting Gmail 'Send mail as' setup)"
         print(f"Outbound From: {smtp_cfg['from']} (Reply-To: {smtp_cfg.get('reply_to') or smtp_cfg['from']}, status: {alias_status})")
+    discord_target = _discord_target_summary(args)
+    print(f"Discord reporting: {f'enabled ({discord_target})' if discord_target else 'disabled'}")
     print(
         f"Tracked requests: {len(reqs_state)} (seeded={seeded_cnt}, emailed={notified_cnt}, "
         f"skipped={skipped_cnt}, settling={settling_cnt})"
@@ -1688,9 +1815,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--smtp-sender-name", default="", help="Override SMTP_SENDER_NAME")
     p.add_argument("--imap-host", default="", help="Override IMAP_HOST for From-alias verification")
     p.add_argument("--imap-port", type=int, default=0, help="Override IMAP_PORT (default: 993)")
-    p.add_argument("--discord-webhook", default="", help="Optional Discord webhook URL for alias verification alerts")
-    p.add_argument("--discord-bot-token", default="", help="Optional Discord bot token for alias verification alerts")
-    p.add_argument("--discord-channel-id", default="", help="Optional Discord channel ID for alias verification alerts")
+    p.add_argument("--discord-webhook", default="", help="Optional Discord webhook URL for sent-email reports and alias verification alerts")
+    p.add_argument("--discord-bot-token", default="", help="Optional Discord bot token for sent-email reports and alias verification alerts")
+    p.add_argument("--discord-channel-id", default="", help="Optional Discord channel ID for sent-email reports and alias verification alerts")
+    p.add_argument("--no-discord-report", action="store_true", help="Disable posting a Discord message when a user email is sent")
 
     sub = p.add_subparsers(dest="command", required=True)
     dm = sub.add_parser("daemon", help="Run continuously, emailing users as requested media becomes playable on Plex")
