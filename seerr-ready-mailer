@@ -14,14 +14,19 @@ import argparse
 import datetime as dt
 import email
 import email.utils
+import fcntl
 import html
 import imaplib
 import json
+import math
 import os
+import re
 import signal
 import smtplib
+import socket
 import sqlite3
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -31,6 +36,39 @@ from contextlib import closing
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
+
+VERSION = "1.3.0"
+RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
+
+
+def _env_int(name: str, default: int, min_val: int = 0) -> int:
+    raw = os.environ.get(name, "").strip().strip('"').strip("'")
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val >= min_val else default
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float, min_val: float = 0.0) -> float:
+    raw = os.environ.get(name, "").strip().strip('"').strip("'")
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        if not math.isfinite(val) or val < min_val:
+            return default
+        return val
+    except ValueError:
+        return default
+
+
+DEFAULT_HTTP_RETRIES = _env_int("SEERR_MAILER_HTTP_RETRIES", 2, min_val=0)
+DEFAULT_HTTP_BACKOFF = _env_float("SEERR_MAILER_HTTP_BACKOFF", 0.5, min_val=0.0)
+MAX_DISCORD_RETRY_QUEUE = 100
+MAX_DISCORD_RETRY_ATTEMPTS = 6
 
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
@@ -99,24 +137,184 @@ def _load_json(path: Path, default: Any) -> Any:
         return default
 
 
+class StateLockBusyError(RuntimeError):
+    """Raised when another process holds the exclusive state lockfile."""
+
+
+class StateLock:
+    """Exclusive flock-based lockfile protecting ready_state.json and retry queue mutations."""
+
+    def __init__(self, lock_path: Path, *, nonblocking: bool = False) -> None:
+        self.lock_path = Path(lock_path)
+        self.nonblocking = bool(nonblocking)
+        self._fh: Any = None
+
+    def __enter__(self) -> StateLock:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(self.lock_path, "a+", encoding="utf-8")
+        flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if self.nonblocking else 0)
+        try:
+            fcntl.flock(fh.fileno(), flags)
+        except BlockingIOError as exc:
+            fh.close()
+            raise StateLockBusyError(f"State lock is already held: {self.lock_path}") from exc
+        except Exception:
+            fh.close()
+            raise
+        try:
+            fh.seek(0)
+            fh.truncate()
+            fh.write(f"pid={os.getpid()} acquired_at={_utc_iso()}\n")
+            fh.flush()
+        except OSError:
+            pass
+        self._fh = fh
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        fh = self._fh
+        self._fh = None
+        if fh is not None:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
 def _save_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    raw = json.dumps(data, indent=2)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
 
 def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(record) + "\n")
+        fh.flush()
 
 
-def _http_json(url: str, headers: dict[str, str] | None = None, timeout: int = 15) -> tuple[int, Any]:
-    req = urllib.request.Request(url, headers=dict(headers or {}), method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="ignore")
-        return resp.status, (json.loads(raw) if raw else {})
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_DISCORD_MD_ESCAPE_RE = re.compile(r"([\\*_~|`>\[\]])")
+_DISCORD_MENTION_RE = re.compile(r"@(everyone|here)|<(@[!&]?|#)(\d+)>", re.I)
+
+
+def _sanitize_header_text(text: str) -> str:
+    cleaned = _CONTROL_CHARS_RE.sub(" ", str(text or ""))
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _sanitize_http_url(url: str) -> str:
+    raw = _CONTROL_CHARS_RE.sub("", str(url or "")).strip()
+    if not raw:
+        return ""
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return ""
+    return raw
+
+
+def sanitize_discord_mentions(text: str) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        if match.group(1):
+            return f"@\u200b{match.group(1)}"
+        return f"<\u200b{match.group(2)}{match.group(3)}>"
+
+    return _DISCORD_MENTION_RE.sub(_repl, str(text or ""))
+
+
+def escape_discord_markdown(text: str, *, in_code: bool = False) -> str:
+    safe = sanitize_discord_mentions(_CONTROL_CHARS_RE.sub(" ", str(text or "")))
+    if in_code:
+        return safe.replace("`", "'")
+    return _DISCORD_MD_ESCAPE_RE.sub(r"\\\1", safe)
+
+
+def _extract_retry_after(headers: Any, body_bytes: bytes = b"", fallback: float = 0.5) -> float:
+    if headers is not None:
+        ra = headers.get("Retry-After") or headers.get("X-RateLimit-Reset-After")
+        if ra:
+            try:
+                return min(60.0, max(0.0, float(str(ra).strip())))
+            except ValueError:
+                pass
+    if body_bytes:
+        try:
+            parsed = json.loads(body_bytes.decode("utf-8", errors="ignore"))
+            if isinstance(parsed, dict) and parsed.get("retry_after") is not None:
+                return min(60.0, max(0.0, float(parsed["retry_after"])))
+        except Exception:
+            pass
+    return min(60.0, max(0.0, float(fallback)))
+
+
+def _http_json(
+    url: str,
+    headers: dict[str, str] | None = None,
+    timeout: int = 15,
+    *,
+    retries: int = DEFAULT_HTTP_RETRIES,
+    backoff: float = DEFAULT_HTTP_BACKOFF,
+    sleep_fn: Any = time.sleep,
+) -> tuple[int, Any]:
+    hdrs = dict(headers or {})
+    hdrs.setdefault("User-Agent", f"seerr-ready-mailer/{VERSION}")
+    eff_retries = max(0, int(retries))
+    eff_backoff = max(0.0, float(backoff))
+    last_exc: Exception | None = None
+    for attempt in range(eff_retries + 1):
+        req = urllib.request.Request(url, headers=hdrs, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="ignore")
+                return resp.status, (json.loads(raw) if raw else {})
+        except urllib.error.HTTPError as exc:
+            if exc.code in RETRYABLE_HTTP_CODES and attempt < eff_retries:
+                last_exc = exc
+                delay = _extract_retry_after(getattr(exc, "headers", None), fallback=eff_backoff * (2 ** attempt))
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                if delay > 0:
+                    sleep_fn(delay)
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
+            if attempt < eff_retries:
+                last_exc = exc
+                delay = min(30.0, eff_backoff * (2 ** attempt))
+                if delay > 0:
+                    sleep_fn(delay)
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 
 def format_season_label(seasons: list[int]) -> str:
@@ -141,11 +339,24 @@ def build_plex_watch_url(machine_id: str, target_rating_key: str, fallback_web_u
     return "https://app.plex.tv/desktop"
 
 
+def _parse_port(val: Any, default: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    s = str(val).strip().strip('"').strip("'")
+    if not s:
+        return default
+    try:
+        port = int(s)
+    except ValueError:
+        return default
+    return port if 1 <= port <= 65535 else default
+
+
 def resolve_smtp_config(args: argparse.Namespace, seerr_settings: dict[str, Any]) -> dict[str, Any] | None:
     host = (getattr(args, "smtp_host", "") or _clean_env("SMTP_HOST")).strip()
     if host:
         port_raw = getattr(args, "smtp_port", 0) or _clean_env("SMTP_PORT", "587")
-        port = int(port_raw or 587)
+        port = _parse_port(port_raw, 587)
         tls_env = _clean_env("SMTP_TLS")
         ssl_env = _clean_env("SMTP_SSL")
         use_tls = bool(getattr(args, "smtp_tls", False)) or _parse_bool(tls_env)
@@ -158,7 +369,7 @@ def resolve_smtp_config(args: argparse.Namespace, seerr_settings: dict[str, Any]
         reply_to = (getattr(args, "smtp_reply_to", "") or _clean_env("SMTP_REPLY_TO") or from_addr).strip()
         default_imap = "imap.gmail.com" if host.lower().endswith("gmail.com") else ""
         imap_host = (getattr(args, "imap_host", "") or _clean_env("IMAP_HOST", default_imap)).strip()
-        imap_port = int(getattr(args, "imap_port", 0) or _clean_env("IMAP_PORT", "993") or 993)
+        imap_port = _parse_port(getattr(args, "imap_port", 0) or _clean_env("IMAP_PORT", "993"), 993)
         return {
             "host": host,
             "port": port,
@@ -184,10 +395,10 @@ def resolve_smtp_config(args: argparse.Namespace, seerr_settings: dict[str, Any]
         reply_to = (getattr(args, "smtp_reply_to", "") or _clean_env("SMTP_REPLY_TO") or from_addr).strip()
         default_imap = "imap.gmail.com" if s_host.lower().endswith("gmail.com") else ""
         imap_host = (getattr(args, "imap_host", "") or _clean_env("IMAP_HOST", default_imap)).strip()
-        imap_port = int(getattr(args, "imap_port", 0) or _clean_env("IMAP_PORT", "993") or 993)
+        imap_port = _parse_port(getattr(args, "imap_port", 0) or _clean_env("IMAP_PORT", "993"), 993)
         return {
             "host": s_host,
-            "port": int(opts.get("smtpPort") or 587),
+            "port": _parse_port(opts.get("smtpPort"), 587),
             "tls": not secure,
             "ssl": secure,
             "user": str(opts.get("authUser") or "").strip(),
@@ -224,9 +435,10 @@ def _bare_email(addr: str) -> str:
 
 
 def _format_address(sender_name: str, addr: str) -> str:
-    a = (addr or "").strip()
-    if sender_name and "<" not in a:
-        return f"{sender_name} <{a}>"
+    a = _sanitize_header_text(addr)
+    name = _sanitize_header_text(sender_name)
+    if name and "<" not in a:
+        return email.utils.formataddr((name, a))
     return a
 
 
@@ -406,6 +618,270 @@ def _discord_target_summary(args: argparse.Namespace) -> str | None:
     return None
 
 
+def _build_discord_payload(
+    title: str,
+    description: str = "",
+    color: int = 0xE67E22,
+    *,
+    url: str = "",
+    thumbnail_url: str = "",
+    fields: list[dict[str, Any]] | None = None,
+    footer_text: str = "",
+) -> dict[str, Any]:
+    embed: dict[str, Any] = {
+        "title": sanitize_discord_mentions(title)[:256],
+        "color": color,
+        "timestamp": _utc_now().isoformat(),
+    }
+    if description:
+        embed["description"] = sanitize_discord_mentions(description)[:4000]
+    safe_url = _sanitize_http_url(url)
+    if safe_url:
+        embed["url"] = safe_url
+    safe_thumb = _sanitize_http_url(thumbnail_url)
+    if safe_thumb:
+        embed["thumbnail"] = {"url": safe_thumb}
+    if fields:
+        sanitized_fields = []
+        for f in fields[:25]:
+            if not isinstance(f, dict):
+                continue
+            sanitized_fields.append(
+                {
+                    "name": sanitize_discord_mentions(str(f.get("name") or ""))[:256],
+                    "value": sanitize_discord_mentions(str(f.get("value") or ""))[:1024],
+                    "inline": bool(f.get("inline", False)),
+                }
+            )
+        if sanitized_fields:
+            embed["fields"] = sanitized_fields
+    if footer_text:
+        embed["footer"] = {"text": sanitize_discord_mentions(footer_text)[:2048]}
+    return {"allowed_mentions": {"parse": []}, "embeds": [embed]}
+
+
+def _post_discord_payload(
+    args: argparse.Namespace,
+    payload: dict[str, Any],
+    *,
+    retries: int | None = None,
+    backoff: float | None = None,
+    sleep_fn: Any = time.sleep,
+    defer_long_retry_after: bool = False,
+) -> tuple[bool, bool, str, float | None]:
+    """Post payload to Discord webhook/bot API. Returns (ok, retryable, error_msg, retry_after_hint)."""
+    webhook_url = (getattr(args, "discord_webhook", "") or _clean_env("DISCORD_WEBHOOK_URL")).strip()
+    bot_token = (getattr(args, "discord_bot_token", "") or _clean_env("DISCORD_BOT_TOKEN")).strip()
+    channel_id = (getattr(args, "discord_channel_id", "") or _clean_env("DISCORD_CHANNEL_ID")).strip()
+
+    if webhook_url:
+        safe_wh = _sanitize_http_url(webhook_url)
+        if not safe_wh:
+            return False, False, "invalid Discord webhook URL", None
+        target_url = safe_wh
+        headers = {"Content-Type": "application/json", "User-Agent": f"seerr-ready-mailer/{VERSION}"}
+        target_label = "webhook"
+    elif bot_token and channel_id:
+        target_url = f"https://discord.com/api/v10/channels/{urllib.parse.quote(channel_id, safe='')}/messages"
+        headers = {
+            "Authorization": f"Bot {bot_token}",
+            "Content-Type": "application/json",
+            "User-Agent": f"DiscordBot (https://github.com/aol-/seerr-ready-mailer, {VERSION})",
+        }
+        target_label = "bot channel"
+    else:
+        return False, False, "unconfigured", None
+
+    eff_retries = max(0, int(getattr(args, "http_retries", DEFAULT_HTTP_RETRIES) if retries is None else retries))
+    eff_backoff = max(0.0, float(getattr(args, "http_backoff", DEFAULT_HTTP_BACKOFF) if backoff is None else backoff))
+    raw_body = json.dumps(payload).encode("utf-8")
+
+    last_err = ""
+    last_retry_after: float | None = None
+    for attempt in range(eff_retries + 1):
+        req = urllib.request.Request(target_url, data=raw_body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                if 200 <= resp.status < 300:
+                    return True, False, "", None
+                last_err = f"HTTP {resp.status}"
+                if resp.status in RETRYABLE_HTTP_CODES:
+                    if attempt < eff_retries:
+                        delay = min(15.0, eff_backoff * (2 ** attempt))
+                        if delay > 0:
+                            sleep_fn(delay)
+                        continue
+                    return False, True, last_err, None
+                return False, False, last_err, None
+        except urllib.error.HTTPError as exc:
+            err_body = b""
+            try:
+                err_body = exc.read()
+            except Exception:
+                pass
+            try:
+                exc.close()
+            except Exception:
+                pass
+            last_err = f"HTTP {exc.code}"
+            if exc.code in RETRYABLE_HTTP_CODES:
+                delay = _extract_retry_after(getattr(exc, "headers", None), err_body, fallback=eff_backoff * (2 ** attempt))
+                last_retry_after = delay
+                if defer_long_retry_after and delay > 5.0:
+                    return False, True, last_err, last_retry_after
+                if attempt < eff_retries:
+                    if delay > 0:
+                        sleep_fn(min(5.0, delay))
+                    continue
+                print(f"[warn] Discord {target_label} alert transiently failed ({last_err}); eligible for retry queue", file=sys.stderr, flush=True)
+                return False, True, last_err, last_retry_after
+            print(f"[warn] Discord {target_label} alert permanently failed ({last_err})", file=sys.stderr, flush=True)
+            return False, False, last_err, None
+        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
+            last_err = str(exc)
+            if attempt < eff_retries:
+                delay = min(15.0, eff_backoff * (2 ** attempt))
+                if delay > 0:
+                    sleep_fn(delay)
+                continue
+            print(f"[warn] Discord {target_label} alert failed: {exc}", file=sys.stderr, flush=True)
+            return False, True, last_err, None
+        except Exception as exc:
+            print(f"[warn] Discord {target_label} alert failed: {exc}", file=sys.stderr, flush=True)
+            return False, False, str(exc), None
+    return False, True, last_err or "transient error", last_retry_after
+
+
+def enqueue_discord_retry(
+    state: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    error_msg: str,
+    now_ts: float,
+    retry_after: float | None = None,
+    request_id: int | None = None,
+    max_attempts: int = MAX_DISCORD_RETRY_ATTEMPTS,
+) -> dict[str, Any]:
+    queue = state.setdefault("discord_retry_queue", [])
+    if not isinstance(queue, list):
+        queue = []
+        state["discord_retry_queue"] = queue
+    delay = max(30.0, float(retry_after)) if retry_after is not None else 60.0
+    item = {
+        "id": uuid.uuid4().hex[:12],
+        "request_id": request_id,
+        "payload": payload,
+        "attempts": 1,
+        "max_attempts": max(1, int(max_attempts)),
+        "enqueued_ts": now_ts,
+        "next_retry_ts": now_ts + delay,
+        "last_error": str(error_msg)[:300],
+    }
+    queue.append(item)
+    if len(queue) > MAX_DISCORD_RETRY_QUEUE:
+        del queue[:-MAX_DISCORD_RETRY_QUEUE]
+    return item
+
+
+def flush_discord_retry_queue(
+    args: argparse.Namespace,
+    state: dict[str, Any],
+    state_path: Path,
+    *,
+    now_ts: float | None = None,
+    sleep_fn: Any = time.sleep,
+) -> dict[str, int]:
+    queue = state.get("discord_retry_queue")
+    if not isinstance(queue, list) or not queue or getattr(args, "no_discord_report", False):
+        return {"sent": 0, "rescheduled": 0, "dropped": 0, "deferred": 0}
+    ts = float(_utc_now().timestamp() if now_ts is None else now_ts)
+    kept: list[dict[str, Any]] = []
+    stats = {"sent": 0, "rescheduled": 0, "dropped": 0, "deferred": 0}
+    changed = False
+
+    def _parse_queue_float(raw: Any, default: float) -> float | None:
+        if raw is None:
+            return default
+        if isinstance(raw, bool):
+            return None
+        try:
+            val = float(raw)
+        except (ValueError, TypeError, OverflowError):
+            return None
+        return val if math.isfinite(val) else None
+
+    def _parse_queue_int(raw: Any, default: int, *, min_val: int = 1) -> int | None:
+        if raw is None:
+            return default
+        if isinstance(raw, bool):
+            return None
+        try:
+            if isinstance(raw, float) and not math.isfinite(raw):
+                return None
+            val = int(raw)
+        except (ValueError, TypeError, OverflowError):
+            return None
+        return val if val >= min_val else None
+
+    for entry in queue:
+        if not isinstance(entry, dict) or not isinstance(entry.get("payload"), dict):
+            changed = True
+            stats["dropped"] += 1
+            continue
+        next_retry_ts = _parse_queue_float(entry.get("next_retry_ts"), 0.0)
+        prev_attempts = _parse_queue_int(entry.get("attempts"), 1, min_val=0)
+        max_att = _parse_queue_int(entry.get("max_attempts"), MAX_DISCORD_RETRY_ATTEMPTS, min_val=1)
+        if next_retry_ts is None or prev_attempts is None or max_att is None:
+            print(
+                f"[warn] Dropping malformed queued Discord report id={entry.get('id')}",
+                file=sys.stderr,
+                flush=True,
+            )
+            changed = True
+            stats["dropped"] += 1
+            continue
+        if next_retry_ts > ts:
+            kept.append(entry)
+            stats["deferred"] += 1
+            continue
+
+        ok, retryable, err_msg, ra_hint = _post_discord_payload(args, entry["payload"], retries=0, sleep_fn=sleep_fn)
+        changed = True
+        if ok:
+            stats["sent"] += 1
+            continue
+        attempts = prev_attempts + 1
+        eff_max_att = min(max_att, 100)
+        if retryable and attempts <= eff_max_att:
+            backoff_s = min(3600.0, 60.0 * (2 ** min(max(0, attempts - 1), 10)))
+            if ra_hint is not None and not isinstance(ra_hint, bool):
+                try:
+                    ra_val = float(ra_hint)
+                    if math.isfinite(ra_val) and ra_val > 0:
+                        backoff_s = max(backoff_s, ra_val)
+                except (ValueError, TypeError, OverflowError):
+                    pass
+            updated = dict(entry)
+            updated["attempts"] = attempts
+            updated["next_retry_ts"] = ts + backoff_s
+            updated["last_error"] = str(err_msg)[:300]
+            kept.append(updated)
+            stats["rescheduled"] += 1
+        else:
+            print(
+                f"[warn] Dropping queued Discord report id={entry.get('id')} after {attempts - 1} attempt(s): {err_msg}",
+                file=sys.stderr,
+                flush=True,
+            )
+            stats["dropped"] += 1
+
+    if changed:
+        state["discord_retry_queue"] = kept
+        state["updated_at"] = _utc_iso()
+        _save_json(state_path, state)
+    return stats
+
+
 def send_discord_alert(
     args: argparse.Namespace,
     title: str,
@@ -416,61 +892,36 @@ def send_discord_alert(
     thumbnail_url: str = "",
     fields: list[dict[str, Any]] | None = None,
     footer_text: str = "",
+    retry_queue_state: dict[str, Any] | None = None,
+    state_path: Path | None = None,
+    request_id: int | None = None,
+    now_ts: float | None = None,
 ) -> bool:
-    embed: dict[str, Any] = {
-        "title": title[:256],
-        "color": color,
-        "timestamp": _utc_now().isoformat(),
-    }
-    if description:
-        embed["description"] = description[:4000]
-    if url and url.startswith("http"):
-        embed["url"] = url
-    if thumbnail_url and thumbnail_url.startswith("http"):
-        embed["thumbnail"] = {"url": thumbnail_url}
-    if fields:
-        embed["fields"] = fields[:25]
-    if footer_text:
-        embed["footer"] = {"text": footer_text[:2048]}
-
-    raw_body = json.dumps({"embeds": [embed]}).encode("utf-8")
-
-    webhook_url = (getattr(args, "discord_webhook", "") or _clean_env("DISCORD_WEBHOOK_URL")).strip()
-    if webhook_url:
-        req = urllib.request.Request(
-            webhook_url,
-            data=raw_body,
-            headers={"Content-Type": "application/json", "User-Agent": "seerr-ready-mailer/1.2"},
-            method="POST",
+    payload = _build_discord_payload(
+        title,
+        description,
+        color,
+        url=url,
+        thumbnail_url=thumbnail_url,
+        fields=fields,
+        footer_text=footer_text,
+    )
+    ok, retryable, err_msg, ra_hint = _post_discord_payload(
+        args, payload, defer_long_retry_after=(retry_queue_state is not None)
+    )
+    if not ok and retryable and retry_queue_state is not None:
+        enqueue_discord_retry(
+            retry_queue_state,
+            payload,
+            error_msg=err_msg,
+            now_ts=float(_utc_now().timestamp() if now_ts is None else now_ts),
+            retry_after=ra_hint,
+            request_id=request_id,
         )
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                return 200 <= resp.status < 300
-        except Exception as exc:
-            print(f"[warn] Discord webhook alert failed: {exc}", file=sys.stderr, flush=True)
-            return False
-
-    bot_token = (getattr(args, "discord_bot_token", "") or _clean_env("DISCORD_BOT_TOKEN")).strip()
-    channel_id = (getattr(args, "discord_channel_id", "") or _clean_env("DISCORD_CHANNEL_ID")).strip()
-    if bot_token and channel_id:
-        req = urllib.request.Request(
-            f"https://discord.com/api/v10/channels/{urllib.parse.quote(channel_id, safe='')}/messages",
-            data=raw_body,
-            headers={
-                "Authorization": f"Bot {bot_token}",
-                "Content-Type": "application/json",
-                "User-Agent": "DiscordBot (https://github.com/aol-/seerr-ready-mailer, 1.2.0)",
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                return 200 <= resp.status < 300
-        except Exception as exc:
-            print(f"[warn] Discord bot channel alert failed: {exc}", file=sys.stderr, flush=True)
-            return False
-
-    return False
+        if state_path is not None:
+            retry_queue_state["updated_at"] = _utc_iso()
+            _save_json(state_path, retry_queue_state)
+    return ok
 
 
 def report_sent_email_to_discord(
@@ -486,10 +937,15 @@ def report_sent_email_to_discord(
     watch_url: str,
     poster_url: str = "",
     seasons: list[int] | None = None,
+    retry_queue_state: dict[str, Any] | None = None,
+    state_path: Path | None = None,
+    now_ts: float | None = None,
 ) -> bool:
     if getattr(args, "no_discord_report", False):
         return False
-    display_title = f"{title} ({year})" if year else title
+    safe_title = escape_discord_markdown(title)
+    safe_year = escape_discord_markdown(year)
+    display_title = f"{safe_title} ({safe_year})" if safe_year else safe_title
     season_label = format_season_label(seasons or []) if media_type == "tv" else ""
     if media_type == "tv" and season_label:
         embed_title = f"\U0001f4e7 Ready Email Sent: {display_title} \u2014 {season_label}"
@@ -501,22 +957,32 @@ def report_sent_email_to_discord(
         if (media_type == "tv" and season_label)
         else f"{'TV' if media_type == 'tv' else 'Movie'} (`#{request_id}`)"
     )
-    sender_clean = _bare_email(from_addr) or from_addr
+    sender_clean = escape_discord_markdown(_bare_email(from_addr) or from_addr, in_code=True)
+    safe_requester = escape_discord_markdown(requester_name)
+    safe_to = escape_discord_markdown(to_addr, in_code=True)
     fields = [
-        {"name": "Recipient", "value": f"**{requester_name}** (`{to_addr}`)", "inline": True},
+        {"name": "Recipient", "value": f"**{safe_requester}** (`{safe_to}`)", "inline": True},
         {"name": "Sent From", "value": f"`{sender_clean}`", "inline": True},
         {"name": "Request", "value": req_summary, "inline": True},
     ]
+    call_kwargs: dict[str, Any] = {
+        "color": 0xE5A00D,
+        "url": watch_url,
+        "thumbnail_url": poster_url,
+        "fields": fields,
+        "footer_text": f"Seerr Ready Mailer v{VERSION} \u2022 Playable on Plex",
+    }
+    if retry_queue_state is not None:
+        call_kwargs["retry_queue_state"] = retry_queue_state
+        call_kwargs["state_path"] = state_path
+        call_kwargs["request_id"] = request_id
+        call_kwargs["now_ts"] = now_ts
     try:
         return send_discord_alert(
             args,
             embed_title,
-            f"Notified **{requester_name}** that their requested {media_kind} is ready to watch on Plex.",
-            color=0xE5A00D,
-            url=watch_url,
-            thumbnail_url=poster_url,
-            fields=fields,
-            footer_text="Seerr Ready Mailer \u2022 Playable on Plex",
+            f"Notified **{safe_requester}** that their requested {media_kind} is ready to watch on Plex.",
+            **call_kwargs,
         )
     except Exception as exc:
         print(f"[warn] Discord sent-email report failed for req #{request_id}: {exc}", file=sys.stderr, flush=True)
@@ -650,12 +1116,15 @@ def build_ready_email(
     watch_url: str,
     seasons: list[int] | None = None,
 ) -> EmailMessage:
-    display_title = f"{title} ({year})" if year else title
+    clean_title = _sanitize_header_text(title)
+    clean_year = _sanitize_header_text(year)
+    clean_requester = _sanitize_header_text(requester_name) or "there"
+    display_title = f"{clean_title} ({clean_year})" if clean_year else clean_title
     season_label = format_season_label(seasons or []) if media_type == "tv" else ""
 
     if media_type == "tv" and season_label:
         subject = f"Ready on Plex: {display_title} \u2014 {season_label}"
-        headline = f"Your requested TV show is ready to watch on Plex!"
+        headline = "Your requested TV show is ready to watch on Plex!"
         summary_line = f"{display_title} ({season_label}) is now available on Plex."
     elif media_type == "tv":
         subject = f"Ready on Plex: {display_title}"
@@ -666,12 +1135,15 @@ def build_ready_email(
         headline = "Your requested movie is ready to watch on Plex!"
         summary_line = f"{display_title} is now available on Plex."
 
+    safe_watch_url = _sanitize_http_url(watch_url) or "https://app.plex.tv/desktop"
+    safe_poster_url = _sanitize_http_url(poster_url)
+
     short_overview = (overview or "").strip()
     if len(short_overview) > 360:
         short_overview = short_overview[:357].rstrip() + "..."
 
     plain_lines = [
-        f"Hi {requester_name or 'there'},",
+        f"Hi {clean_requester},",
         "",
         summary_line,
     ]
@@ -680,19 +1152,19 @@ def build_ready_email(
     plain_lines.extend(
         [
             "",
-            f"Watch on Plex: {watch_url}",
+            f"Watch on Plex: {safe_watch_url}",
             "",
             "Enjoy!",
         ]
     )
 
-    esc_name = html.escape(requester_name or "there")
-    esc_headline = html.escape(headline)
-    esc_title = html.escape(display_title)
-    esc_season = html.escape(season_label)
-    esc_overview = html.escape(short_overview)
-    esc_watch = html.escape(watch_url, quote=True)
-    esc_sender = html.escape(smtp_cfg.get("sender_name") or "Plex Media Server")
+    esc_name = html.escape(clean_requester, quote=True)
+    esc_headline = html.escape(headline, quote=True)
+    esc_title = html.escape(display_title, quote=True)
+    esc_season = html.escape(season_label, quote=True)
+    esc_overview = html.escape(short_overview, quote=True)
+    esc_watch = html.escape(safe_watch_url, quote=True)
+    esc_sender = html.escape(_sanitize_header_text(smtp_cfg.get("sender_name") or "Plex Media Server"), quote=True)
 
     season_badge_html = (
         f'<div style="display:inline-block;margin:8px 0 4px 0;padding:4px 10px;'
@@ -703,10 +1175,10 @@ def build_ready_email(
     )
     poster_html = (
         f'<td style="width:128px;vertical-align:top;padding-right:18px;">'
-        f'<img src="{html.escape(poster_url, quote=True)}" alt="{esc_title}" '
+        f'<img src="{html.escape(safe_poster_url, quote=True)}" alt="{esc_title}" '
         f'width="120" style="display:block;border-radius:8px;border:1px solid #2e3440;" />'
         f"</td>"
-        if poster_url
+        if safe_poster_url
         else ""
     )
     overview_html = (
@@ -753,13 +1225,13 @@ def build_ready_email(
 </html>"""
 
     msg = EmailMessage()
-    msg["Subject"] = subject
-    sender_name = smtp_cfg.get("sender_name") or ""
-    from_addr = smtp_cfg["from"]
-    reply_to = smtp_cfg.get("reply_to") or from_addr
+    msg["Subject"] = _sanitize_header_text(subject)
+    sender_name = _sanitize_header_text(smtp_cfg.get("sender_name") or "")
+    from_addr = _sanitize_header_text(smtp_cfg["from"])
+    reply_to = _sanitize_header_text(smtp_cfg.get("reply_to") or from_addr)
     msg["From"] = _format_address(sender_name, from_addr)
     msg["Reply-To"] = _format_address(sender_name, reply_to)
-    msg["To"] = to_addr
+    msg["To"] = _sanitize_header_text(to_addr)
     msg.set_content("\n".join(plain_lines))
     msg.add_alternative(html_body, subtype="html")
     return msg
@@ -996,12 +1468,36 @@ def _should_skip_user(req: dict[str, Any], skip_users: set[str]) -> str | None:
 
 
 def _load_state(state_path: Path) -> dict[str, Any]:
-    raw = _load_json(state_path, {})
+    raw: Any = {}
+    if state_path.exists():
+        try:
+            raw = json.loads(state_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError(f"Expected JSON object in state file, got {type(raw).__name__}")
+        except Exception as exc:
+            backup = state_path.with_name(f"{state_path.name}.corrupt.{int(time.time())}")
+            if backup.exists():
+                backup = state_path.with_name(f"{state_path.name}.corrupt.{int(time.time())}.{os.getpid()}.{uuid.uuid4().hex[:6]}")
+            try:
+                os.replace(state_path, backup)
+                print(f"[warn] Corrupt state file backed up to {backup}: {exc}", file=sys.stderr, flush=True)
+            except OSError:
+                print(f"[warn] Failed reading {state_path}: {exc}", file=sys.stderr, flush=True)
+            raw = {}
     if not isinstance(raw, dict):
         raw = {}
     if not isinstance(raw.get("requests"), dict):
         raw["requests"] = {}
+    if not isinstance(raw.get("discord_retry_queue"), list):
+        raw["discord_retry_queue"] = []
     return raw
+
+
+def _resolve_lock_path(args: argparse.Namespace) -> Path:
+    explicit = str(getattr(args, "lock_file", "") or _clean_env("SEERR_MAILER_LOCK_FILE")).strip()
+    if explicit:
+        return Path(explicit)
+    return Path(args.data_dir) / "seerr_ready_mailer.lock"
 
 
 def process_poll_cycle(
@@ -1038,7 +1534,10 @@ def process_poll_cycle(
     now_ts = now.timestamp()
     ts_now = _utc_iso(now)
 
-    counts = {"seeded": 0, "emailed": 0, "skipped": 0, "settling": 0, "errors": 0}
+    counts = {"seeded": 0, "emailed": 0, "skipped": 0, "settling": 0, "errors": 0, "discord_retried": 0}
+    if not seed_mode and not dry_run:
+        rq_stats = flush_discord_retry_queue(args, state, state_path, now_ts=now_ts)
+        counts["discord_retried"] = rq_stats["sent"]
     dirty = False
     plex_tv_cache: dict[str, dict[str, Any] | None] = {}
 
@@ -1158,6 +1657,9 @@ def process_poll_cycle(
                 from_addr=smtp_cfg["from"],
                 watch_url=watch_url,
                 poster_url=meta["poster_url"],
+                retry_queue_state=state,
+                state_path=state_path,
+                now_ts=now_ts,
             )
             _append_jsonl(
                 sent_log_path,
@@ -1282,6 +1784,9 @@ def process_poll_cycle(
                 watch_url=watch_url,
                 poster_url=meta["poster_url"],
                 seasons=playable_now,
+                retry_queue_state=state,
+                state_path=state_path,
+                now_ts=now_ts,
             )
             _append_jsonl(
                 sent_log_path,
@@ -1504,6 +2009,9 @@ def process_poll_cycle(
             watch_url=watch_url,
             poster_url=meta["poster_url"],
             seasons=playable_now,
+            retry_queue_state=state,
+            state_path=state_path,
+            now_ts=now_ts,
         )
         _append_jsonl(
             sent_log_path,
@@ -1534,7 +2042,7 @@ def process_poll_cycle(
         state["seeded_at"] = state.get("seeded_at") or ts_now
         state["updated_at"] = ts_now
         _save_json(state_path, state)
-    elif dirty:
+    elif dirty and not dry_run:
         state["updated_at"] = ts_now
         _save_json(state_path, state)
 
@@ -1554,19 +2062,32 @@ def _ensure_baseline_seed(args: argparse.Namespace) -> bool:
 
 
 def cmd_seed(args: argparse.Namespace) -> int:
-    counts = process_poll_cycle(args, seed_mode=True)
+    try:
+        with StateLock(_resolve_lock_path(args), nonblocking=True):
+            counts = process_poll_cycle(args, seed_mode=True)
+    except StateLockBusyError as exc:
+        print(f"[warn] {exc}", file=sys.stderr, flush=True)
+        return 1
     state_path = Path(args.data_dir) / "ready_state.json"
     print(f"Seeded {counts['seeded']} ready request(s) into {state_path} (0 emails sent).", flush=True)
     return 0
 
 
 def cmd_once(args: argparse.Namespace) -> int:
-    if _ensure_baseline_seed(args):
-        return 0
-    counts = process_poll_cycle(args, seed_mode=False, dry_run=bool(args.dry_run))
+    if args.dry_run:
+        counts = process_poll_cycle(args, seed_mode=False, dry_run=True)
+    else:
+        try:
+            with StateLock(_resolve_lock_path(args), nonblocking=True):
+                if _ensure_baseline_seed(args):
+                    return 0
+                counts = process_poll_cycle(args, seed_mode=False, dry_run=False)
+        except StateLockBusyError as exc:
+            print(f"[warn] {exc}", file=sys.stderr, flush=True)
+            return 1
     print(
         f"Poll complete: emailed={counts['emailed']} skipped={counts['skipped']} "
-        f"settling={counts['settling']} errors={counts['errors']}",
+        f"settling={counts['settling']} discord_retried={counts['discord_retried']} errors={counts['errors']}",
         flush=True,
     )
     return 1 if counts["errors"] > 0 else 0
@@ -1583,35 +2104,43 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     smtp_cfg = resolve_smtp_config(args, seerr_settings)
     from_display = smtp_cfg["from"] if smtp_cfg else "unconfigured"
     discord_target = _discord_target_summary(args)
+    lock_path = _resolve_lock_path(args)
     print(
-        f"[start] seerr-ready-mailer daemon starting (interval={interval}s, settle={args.settle_seconds}s, "
+        f"[start] seerr-ready-mailer v{VERSION} daemon starting (interval={interval}s, settle={args.settle_seconds}s, "
         f"from={from_display}, discord_reports={'on' if discord_target else 'off'}, skip_users={skip_users}, data_dir={args.data_dir})",
         flush=True,
     )
 
     try:
-        _ensure_baseline_seed(args)
+        with StateLock(lock_path, nonblocking=True):
+            _ensure_baseline_seed(args)
+            state_path = Path(args.data_dir) / "ready_state.json"
+            if smtp_cfg:
+                check_from_alias_watchdog(args, smtp_cfg, _load_state(state_path), state_path, init_only=True)
+    except StateLockBusyError as exc:
+        print(f"[error] {exc}", file=sys.stderr, flush=True)
+        return 1
     except Exception as exc:
         print(f"[error] Initial seed failed: {exc}", file=sys.stderr, flush=True)
         return 1
 
     state_path = Path(args.data_dir) / "ready_state.json"
-    if smtp_cfg:
-        check_from_alias_watchdog(args, smtp_cfg, _load_state(state_path), state_path, init_only=True)
-
     while not _STOP_REQUESTED:
         try:
-            counts = process_poll_cycle(args, seed_mode=False)
-            if counts["emailed"] or counts["skipped"] or counts["settling"] or counts["errors"]:
-                print(
-                    f"[poll] emailed={counts['emailed']} skipped={counts['skipped']} "
-                    f"settling={counts['settling']} errors={counts['errors']}",
-                    flush=True,
-                )
-            if smtp_cfg:
-                if counts["emailed"] > 0:
-                    check_from_alias_watchdog(args, smtp_cfg, _load_state(state_path), state_path, after_real_send=True)
-                check_from_alias_watchdog(args, smtp_cfg, _load_state(state_path), state_path)
+            with StateLock(lock_path, nonblocking=True):
+                counts = process_poll_cycle(args, seed_mode=False)
+                if counts["emailed"] or counts["skipped"] or counts["settling"] or counts["errors"] or counts["discord_retried"]:
+                    print(
+                        f"[poll] emailed={counts['emailed']} skipped={counts['skipped']} "
+                        f"settling={counts['settling']} discord_retried={counts['discord_retried']} errors={counts['errors']}",
+                        flush=True,
+                    )
+                if smtp_cfg:
+                    if counts["emailed"] > 0:
+                        check_from_alias_watchdog(args, smtp_cfg, _load_state(state_path), state_path, after_real_send=True)
+                    check_from_alias_watchdog(args, smtp_cfg, _load_state(state_path), state_path)
+        except StateLockBusyError as exc:
+            print(f"[warn] Skipping poll cycle ({exc})", file=sys.stderr, flush=True)
         except Exception as exc:
             print(f"[error] Poll cycle failed: {exc}", file=sys.stderr, flush=True)
 
@@ -1674,7 +2203,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             alias_status = f"rewritten -> {obs} (awaiting Gmail 'Send mail as' setup)"
         print(f"Outbound From: {smtp_cfg['from']} (Reply-To: {smtp_cfg.get('reply_to') or smtp_cfg['from']}, status: {alias_status})")
     discord_target = _discord_target_summary(args)
-    print(f"Discord reporting: {f'enabled ({discord_target})' if discord_target else 'disabled'}")
+    retry_q = state.get("discord_retry_queue") or []
+    print(f"Discord reporting: {f'enabled ({discord_target})' if discord_target else 'disabled'} (retry_queue={len(retry_q)})")
     print(
         f"Tracked requests: {len(reqs_state)} (seeded={seeded_cnt}, emailed={notified_cnt}, "
         f"skipped={skipped_cnt}, settling={settling_cnt})"
@@ -1705,36 +2235,41 @@ def cmd_verify_from(args: argparse.Namespace) -> int:
         return 0
 
     state_path = Path(args.data_dir) / "ready_state.json"
-    state = _load_state(state_path)
-    ts_now = _utc_iso()
-    ok, actual = probe_from_alias_loopback(smtp_cfg)
-    state["last_observed_from"] = actual
-    state["last_alias_check_ts"] = _utc_now().timestamp()
+    try:
+        with StateLock(_resolve_lock_path(args), nonblocking=True):
+            state = _load_state(state_path)
+            ts_now = _utc_iso()
+            ok, actual = probe_from_alias_loopback(smtp_cfg)
+            state["last_observed_from"] = actual
+            state["last_alias_check_ts"] = _utc_now().timestamp()
 
-    if ok:
-        was_verified = str(state.get("from_alias_verified") or "").lower() == expected
-        state["from_alias_verified"] = expected
-        state["from_alias_verified_at"] = ts_now
-        state["alias_in_progress"] = False
-        state["updated_at"] = ts_now
-        _save_json(state_path, state)
-        if not was_verified:
-            send_discord_alert(
-                args,
-                f"\u2705 Outbound Email Alias Verified: {expected}",
-                f"`seerr-ready-mailer` confirmed that `{smtp_cfg['host']}` now preserves **`From: {expected}`**.",
-                color=0x2ECC71,
+            if ok:
+                was_verified = str(state.get("from_alias_verified") or "").lower() == expected
+                state["from_alias_verified"] = expected
+                state["from_alias_verified_at"] = ts_now
+                state["alias_in_progress"] = False
+                state["updated_at"] = ts_now
+                _save_json(state_path, state)
+                if not was_verified:
+                    send_discord_alert(
+                        args,
+                        f"\u2705 Outbound Email Alias Verified: {expected}",
+                        f"`seerr-ready-mailer` confirmed that `{smtp_cfg['host']}` now preserves **`From: {expected}`**.",
+                        color=0x2ECC71,
+                    )
+                print(f"VERIFIED: Outbound emails preserve From: {expected}")
+                return 0
+
+            state["updated_at"] = ts_now
+            _save_json(state_path, state)
+            print(
+                f"REWRITTEN: SMTP server rewrote From: {expected} -> {actual}. "
+                f"Add {expected} under Gmail Settings -> See all settings -> Accounts -> Send mail as (Treat as an alias)."
             )
-        print(f"VERIFIED: Outbound emails preserve From: {expected}")
-        return 0
-
-    state["updated_at"] = ts_now
-    _save_json(state_path, state)
-    print(
-        f"REWRITTEN: SMTP server rewrote From: {expected} -> {actual}. "
-        f"Add {expected} under Gmail Settings -> See all settings -> Accounts -> Send mail as (Treat as an alias)."
-    )
-    return 1
+            return 1
+    except StateLockBusyError as exc:
+        print(f"[warn] {exc}", file=sys.stderr, flush=True)
+        return 1
 
 
 def cmd_smtp_check(args: argparse.Namespace) -> int:
@@ -1780,6 +2315,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Watch Seerr requests, verify live Plex availability, and email requesters when their media is ready."
     )
+    p.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     p.add_argument("--seerr-config", default=_clean_env("SEERR_CONFIG", defs["seerr_config"]))
     p.add_argument("--seerr-db", default=_clean_env("SEERR_DB", ""))
     p.add_argument("--seerr-url", default=_clean_env("SEERR_URL", "http://127.0.0.1:5055"))
@@ -1788,6 +2324,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--plex-token", default=_clean_env("PLEX_TOKEN", ""))
     p.add_argument("--data-dir", default=defs["data_dir"])
     p.add_argument(
+        "--lock-file",
+        default=_clean_env("SEERR_MAILER_LOCK_FILE", ""),
+        help="Optional flock lockfile path (default: <data-dir>/seerr_ready_mailer.lock)",
+    )
+    p.add_argument(
+        "--http-retries",
+        type=int,
+        default=DEFAULT_HTTP_RETRIES,
+        help="Immediate retry count on HTTP 429/5xx/network errors (default: %(default)s)",
+    )
+    p.add_argument(
+        "--http-backoff",
+        type=float,
+        default=DEFAULT_HTTP_BACKOFF,
+        help="Initial exponential backoff seconds for HTTP retries (default: %(default)s)",
+    )
+    p.add_argument(
         "--skip-users",
         default=_clean_env("SKIP_USERS", ""),
         help="Comma-separated Plex usernames, usernames, or emails to skip sending ready emails to",
@@ -1795,13 +2348,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--interval",
         type=int,
-        default=int(_clean_env("POLL_INTERVAL", "30") or 30),
+        default=_env_int("POLL_INTERVAL", 30, min_val=5),
         help="Daemon poll interval in seconds (default: 30)",
     )
     p.add_argument(
         "--settle-seconds",
         type=int,
-        default=int(_clean_env("SETTLE_SECONDS", "600") or 600),
+        default=_env_int("SETTLE_SECONDS", 600, min_val=0),
         help="Quiet-window seconds before emailing partially completed multi-season TV requests (default: 600)",
     )
     p.add_argument("--smtp-host", default="", help="Override SMTP_HOST")
@@ -1838,8 +2391,21 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main() -> int:
-    args = build_parser().parse_args()
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.http_retries < 0:
+        parser.error("--http-retries must be >= 0.")
+    if not math.isfinite(args.http_backoff) or args.http_backoff < 0.0:
+        parser.error("--http-backoff must be a finite number >= 0.")
+    if args.smtp_port and not (1 <= args.smtp_port <= 65535):
+        parser.error("--smtp-port must be between 1 and 65535.")
+    if args.imap_port and not (1 <= args.imap_port <= 65535):
+        parser.error("--imap-port must be between 1 and 65535.")
+    if args.interval < 5:
+        parser.error("--interval must be >= 5.")
+    if args.settle_seconds < 0:
+        parser.error("--settle-seconds must be >= 0.")
     if args.command == "daemon":
         return cmd_daemon(args)
     if args.command == "once":

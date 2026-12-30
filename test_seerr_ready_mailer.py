@@ -1,11 +1,13 @@
 import datetime as dt
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import sqlite3
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -527,6 +529,266 @@ class SeerrReadyMailerTests(unittest.TestCase):
             c2 = srm.process_poll_cycle(args)
             self.assertEqual(c2["emailed"], 0)
             self.assertEqual(len(sent_emails), 1)
+
+    def test_atomic_lockfile_contention_and_corrupt_state_recovery(self) -> None:
+        lock_path = self.data_dir / "seerr_ready_mailer.lock"
+        with srm.StateLock(lock_path, nonblocking=True):
+            with self.assertRaises(srm.StateLockBusyError):
+                with srm.StateLock(lock_path, nonblocking=True):
+                    pass
+
+        # Corrupt state file is backed up and replaced cleanly without crashing
+        state_path = self.data_dir / "ready_state.json"
+        state_path.write_text("{corrupt-json", encoding="utf-8")
+        recovered = srm._load_state(state_path)
+        self.assertEqual(recovered["requests"], {})
+        self.assertEqual(recovered["discord_retry_queue"], [])
+        backups = list(self.data_dir.glob("ready_state.json.corrupt.*"))
+        self.assertEqual(len(backups), 1)
+
+    def test_html_header_url_and_discord_escaping(self) -> None:
+        smtp_cfg = srm.resolve_smtp_config(self._make_args(), {})
+        assert smtp_cfg is not None
+        msg = srm.build_ready_email(
+            smtp_cfg,
+            to_addr="alice@example.com\r\nBcc: evil@example.com",
+            requester_name="<b>Alice</b>\nAdmin",
+            media_type="movie",
+            title='Alien <script>alert("x")</script>\r\nInjected',
+            year="1979",
+            overview='<img src=x onerror=alert(1)> & "friends"',
+            poster_url="javascript:alert(1)",
+            watch_url="javascript:evil()",
+        )
+        self.assertNotIn("\r", msg["Subject"])
+        self.assertNotIn("\n", msg["Subject"])
+        self.assertNotIn("\r", msg["To"])
+        html_part = msg.get_body(preferencelist=("html",)).get_content()
+        self.assertNotIn("<script>", html_part)
+        self.assertIn("&lt;script&gt;", html_part)
+        self.assertNotIn("javascript:", html_part)
+        self.assertIn("https://app.plex.tv/desktop", html_part)
+
+        # Discord escaping neutralizes @everyone/@here/mentions and markdown injection
+        payload = srm._build_discord_payload(
+            "Alert @everyone <@12345>",
+            f"Notified **{srm.escape_discord_markdown('*alice* @here `cmd`')}**",
+            url="javascript:alert(1)",
+            thumbnail_url="https://image.tmdb.org/t/p/w300/ok.jpg",
+        )
+        self.assertEqual(payload["allowed_mentions"], {"parse": []})
+        embed = payload["embeds"][0]
+        self.assertNotIn("@everyone", embed["title"])
+        self.assertNotIn("@here", embed["description"])
+        self.assertIn("\\*alice\\*", embed["description"])
+        self.assertNotIn("url", embed)
+        self.assertEqual(embed["thumbnail"]["url"], "https://image.tmdb.org/t/p/w300/ok.jpg")
+
+    def test_transient_429_5xx_retry_queue_enqueue_and_flush(self) -> None:
+        args = self._make_args()
+        args.discord_webhook = "https://discord.example.test/api/webhooks/1/tok"
+        args.http_retries = 1
+        args.http_backoff = 0.0
+        state_path = self.data_dir / "ready_state.json"
+        state = {"requests": {}, "discord_retry_queue": []}
+        t0 = 1_700_000_000.0
+
+        # Transient 429 persists past immediate retry -> enqueued into persistent discord_retry_queue
+        def _always_429(req, timeout=10):
+            raise urllib.error.HTTPError(
+                req.full_url, 429, "Too Many", {"Retry-After": "45"}, io.BytesIO(b'{"retry_after": 45}')
+            )
+
+        with mock.patch.object(srm.urllib.request, "urlopen", side_effect=_always_429):
+            ok = srm.send_discord_alert(
+                args,
+                "Test Title",
+                "Test Body",
+                retry_queue_state=state,
+                state_path=state_path,
+                request_id=77,
+                now_ts=t0,
+            )
+        self.assertFalse(ok)
+        self.assertEqual(len(state["discord_retry_queue"]), 1)
+        self.assertEqual(state["discord_retry_queue"][0]["request_id"], 77)
+        self.assertGreaterEqual(state["discord_retry_queue"][0]["next_retry_ts"], t0 + 45.0)
+
+        # Before next_retry_ts -> deferred without attempting HTTP
+        with mock.patch.object(srm.urllib.request, "urlopen") as m_open:
+            st_early = srm.flush_discord_retry_queue(args, state, state_path, now_ts=t0 + 10.0)
+            self.assertEqual(st_early["deferred"], 1)
+            m_open.assert_not_called()
+
+        # At t0 + 60s, Discord returns 503 -> rescheduled with increased attempts
+        def _always_503(req, timeout=10):
+            raise urllib.error.HTTPError(req.full_url, 503, "Unavailable", {}, io.BytesIO(b""))
+
+        with mock.patch.object(srm.urllib.request, "urlopen", side_effect=_always_503):
+            st_503 = srm.flush_discord_retry_queue(args, state, state_path, now_ts=t0 + 60.0)
+        self.assertEqual(st_503["rescheduled"], 1)
+        self.assertEqual(state["discord_retry_queue"][0]["attempts"], 2)
+
+        # Once due again and Discord returns 204 -> sent and queue cleared!
+        class _OkResp:
+            status = 204
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        due_ts = state["discord_retry_queue"][0]["next_retry_ts"] + 1.0
+        with mock.patch.object(srm.urllib.request, "urlopen", return_value=_OkResp()):
+            st_ok = srm.flush_discord_retry_queue(args, state, state_path, now_ts=due_ts)
+        self.assertEqual(st_ok["sent"], 1)
+        self.assertEqual(state["discord_retry_queue"], [])
+
+        # Permanent 400 error is NOT enqueued
+        def _always_400(req, timeout=10):
+            raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(b""))
+
+        with mock.patch.object(srm.urllib.request, "urlopen", side_effect=_always_400):
+            ok_400 = srm.send_discord_alert(
+                args, "Bad", "Payload", retry_queue_state=state, state_path=state_path, now_ts=due_ts
+            )
+        self.assertFalse(ok_400)
+        self.assertEqual(state["discord_retry_queue"], [])
+
+    def test_once_dry_run_fresh_dir_is_strictly_readonly(self) -> None:
+        fresh_dir = self.root / "fresh_dry_run_data"
+        self.con.execute("INSERT INTO media VALUES (201, 'movie', 701, 5, 1, 'rk-dry', NULL)")
+        self.con.execute("INSERT INTO media_request VALUES (201, 'movie', 5, 0, '2026-12-26', 201, 2)")
+        self.con.commit()
+
+        args = srm.build_parser().parse_args(
+            [
+                "--seerr-config",
+                str(self.settings_path),
+                "--seerr-db",
+                str(self.db_path),
+                "--data-dir",
+                str(fresh_dir),
+                "once",
+                "--dry-run",
+            ]
+        )
+        with (
+            mock.patch.object(
+                srm,
+                "verify_plex_movie",
+                return_value={"rating_key": "rk-dry", "title": "Dry Movie", "year": "2026", "summary": "Test"},
+            ),
+            mock.patch.object(
+                srm,
+                "fetch_seerr_metadata",
+                return_value={"title": "Dry Movie", "year": "2026", "overview": "Test", "poster_url": ""},
+            ),
+            mock.patch.object(srm, "send_smtp_message") as m_send,
+        ):
+            rc = srm.cmd_once(args)
+        self.assertEqual(rc, 0)
+        m_send.assert_not_called()
+        self.assertFalse((fresh_dir / "ready_state.json").exists())
+        self.assertFalse(fresh_dir.exists())
+
+    def test_bad_smtp_port_address_quoting_and_cli_validation(self) -> None:
+        with mock.patch.dict(os.environ, {"SMTP_PORT": "badport", "IMAP_PORT": "99999"}, clear=False):
+            cfg = srm.resolve_smtp_config(self._make_args(), {})
+            assert cfg is not None
+            self.assertEqual(cfg["port"], 587)
+            self.assertEqual(cfg["imap_port"], 993)
+            st_args = srm.build_parser().parse_args(
+                [
+                    "--seerr-config",
+                    str(self.settings_path),
+                    "--seerr-db",
+                    str(self.db_path),
+                    "--data-dir",
+                    str(self.data_dir),
+                    "status",
+                ]
+            )
+            self.assertEqual(srm.cmd_status(st_args), 0)
+
+        quoted = srm._format_address('Plex, "Media" Server', "notify@example.com")
+        self.assertIn("notify@example.com", quoted)
+        self.assertTrue(quoted.startswith('"Plex,'))
+
+        for bad_argv in (
+            ["--http-retries", "-1", "status"],
+            ["--http-backoff", "-0.5", "status"],
+            ["--http-backoff", "nan", "status"],
+            ["--smtp-port", "70000", "status"],
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                srm.main(bad_argv)
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_malformed_retry_queue_nondict_state_and_verify_from_lock(self) -> None:
+        state_path = self.data_dir / "ready_state.json"
+        # Non-dict valid JSON must be backed up to .corrupt.* and reset cleanly
+        state_path.write_text("[]", encoding="utf-8")
+        recovered = srm._load_state(state_path)
+        self.assertEqual(recovered["requests"], {})
+        self.assertEqual(len(list(self.data_dir.glob("ready_state.json.corrupt.*"))), 1)
+
+        # Malformed retry queue entries must not raise ValueError or block valid entries
+        args = self._make_args()
+        args.discord_webhook = "https://discord.example.test/api/webhooks/1/tok"
+        t0 = 1_700_000_000.0
+        state = {
+            "requests": {},
+            "discord_retry_queue": [
+                {"id": "bad1", "payload": {"embeds": []}, "next_retry_ts": "not-a-float", "attempts": 1},
+                {"id": "bad2", "payload": {"embeds": []}, "next_retry_ts": float("inf"), "attempts": 1},
+                {"id": "bad3", "payload": {"embeds": []}, "next_retry_ts": 0.0, "attempts": "bad"},
+                {"id": "bad4", "payload": {"embeds": []}, "next_retry_ts": 0.0, "attempts": True},
+                {"id": "ok1", "payload": {"embeds": []}, "next_retry_ts": t0 - 1.0, "attempts": 1},
+            ],
+        }
+
+        class _OkResp:
+            status = 204
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        with mock.patch.object(srm.urllib.request, "urlopen", return_value=_OkResp()):
+            st = srm.flush_discord_retry_queue(args, state, state_path, now_ts=t0)
+        self.assertEqual(st["dropped"], 4)
+        self.assertEqual(st["sent"], 1)
+        self.assertEqual(state["discord_retry_queue"], [])
+
+        # cmd_verify_from respects StateLock contention
+        vf_args = srm.build_parser().parse_args(
+            [
+                "--seerr-config",
+                str(self.settings_path),
+                "--seerr-db",
+                str(self.db_path),
+                "--data-dir",
+                str(self.data_dir),
+                "--smtp-host",
+                "smtp.gmail.com",
+                "--smtp-user",
+                "owner@example.com",
+                "--smtp-pass",
+                "secret",
+                "--smtp-from",
+                "alias@example.com",
+                "verify-from",
+            ]
+        )
+        lock_path = srm._resolve_lock_path(vf_args)
+        with srm.StateLock(lock_path, nonblocking=True):
+            with mock.patch.object(srm, "probe_from_alias_loopback") as m_probe:
+                self.assertEqual(srm.cmd_verify_from(vf_args), 1)
+                m_probe.assert_not_called()
 
 
 if __name__ == "__main__":
